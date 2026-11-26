@@ -52,9 +52,16 @@ import {
 	STALE_QUEUE_REASON,
 	type IdleQueueRefusal,
 } from "./idle-queue-recovery.ts";
+import {
+	decideIdlePromptQueueDispatch,
+	decideRecheckWait,
+	needsSettleRecheck,
+	QueuedPromptDispatchTracker,
+	SettleRecheckTracker,
+} from "./prompt-queue-dispatch.ts";
 import { saveChannelThinkingMode, setThinkingModeEnabled, isThinkingModeEnabled, loadChannelThinkingMode, DEFAULT_THINKING_MODE } from "./thinking-mode.ts";
 import { TypingManager, type TypingChannel } from "./typing-manager.ts";
-import { ChannelSendQueue } from "./send-queue.ts";
+import { ChannelSendQueue, withTimeout } from "./send-queue.ts";
 import { createTypingState, decideTyping, type TypingEvent, type TypingState } from "./typing-policy.ts";
 import { generateTokenStatsMessage } from "./token-stats.ts";
 import type { AgentSession, AgentSessionEvent, SessionMessageEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -84,6 +91,25 @@ import {
 const discordToken = process.env.DISCORD_BOT_TOKEN;
 const debug = process.env.DISCORD_DEBUG === "true";
 const sessionDir = process.env.PI_DISCORD_SESSION_DIR || join(homedir(), ".pi-discord", "sessions");
+
+/**
+ * Bound for the one-shot recheck of a `/queue` accepted in the post-`agent_end`
+ * settle window. A genuinely long turn still drains via its own `agent_end`; a
+ * wedge is recovered by the existing watchdog. This only stops the recheck
+ * task itself from waiting forever.
+ */
+const QUEUED_PROMPT_SETTLE_RECHECK_MS = 120_000;
+
+/** Poll interval for active states that never emit an agent_end (bash, retry). */
+const QUEUED_PROMPT_RECHECK_POLL_MS = 1_000;
+
+/** Cancellable-by-timeout wait that must not keep the process alive on shutdown. */
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		timer.unref?.();
+	});
+}
 
 /**
  * Upper bound on how long an incoming message waits for the previous run to
@@ -470,6 +496,12 @@ const previousTokens = new Map<string, { contextPercent: number; inputTokens: nu
 
 // Track queued prompts per channel (persisted to disk)
 const promptQueue = new Map<string, string[]>();
+// Claims for prompts already handed to an idle session. Held until the new
+// turn settles so a second /queue in the startup window cannot dispatch twice.
+// Claims are session-scoped: a watchdog rebuild cannot be blocked by a claim
+// whose disposed session never settled.
+const queuedPromptDispatches = new QueuedPromptDispatchTracker();
+const queuedPromptSettleRechecks = new SettleRecheckTracker();
 
 // User messages parked because the channel was still draining background
 // subagent work. Persisted to disk so a wedged run (or a restart) cannot lose
@@ -1346,6 +1378,45 @@ function createTypingChannel(channelId: string): TypingChannel {
 }
 
 /**
+ * Hand one queued prompt to the session.
+ *
+ * The claim is taken before the first await and held until `sendUserMessage()`
+ * settles: `isModelActive()` stays false for a short window while a prompt
+ * starts, so without the claim a second `/queue` could dispatch concurrently.
+ * `agent_end` deliberately does not consult the claim — it must be able to
+ * chain the next queued prompt while the previous dispatch is still settling.
+ */
+async function dispatchNextQueuedPrompt(
+	channelId: string,
+	channel: DMChannel | TextChannel | NewsChannel,
+	session: AgentSession
+): Promise<void> {
+	const queue = promptQueue.get(channelId);
+	if (!queue || queue.length === 0) return;
+	const nextPrompt = queue.shift();
+	if (!nextPrompt) return;
+	promptQueue.set(channelId, queue);
+	savePromptQueue();
+	log(`[${channelId}] Processing queued prompt: ${nextPrompt.slice(0, 50)}...`);
+	// The session *instance* is the generation token: a rebuilt session restores
+	// the same UUID, so only instance identity survives a watchdog teardown.
+	const sessionToken: object = session;
+	queuedPromptDispatches.claim(channelId, sessionToken);
+	try {
+		await sendToDiscord(
+			channel,
+			`📤 **Executing queued prompt:**\n${nextPrompt.length > 200 ? nextPrompt.slice(0, 200) + "..." : nextPrompt}`,
+			{ trackInSession: false }
+		);
+		await session.sendUserMessage(nextPrompt);
+	} catch (e) {
+		log(`[${channelId}] Error processing queue: ${e}`);
+	} finally {
+		queuedPromptDispatches.release(channelId, sessionToken);
+	}
+}
+
+/**
  * The end-of-turn work that must happen however the end of the turn was noticed.
  *
  * `agent_end` is the SDK's own signal, but it is only emitted after every awaited
@@ -1385,24 +1456,9 @@ async function finishChannelTurn(
 		log(`[${channelId}] Error calculating token utilization: ${e}`);
 	}
 
-	// Process queued prompts
-	const queue = promptQueue.get(channelId);
-	if (!queue || queue.length === 0) return;
-	const nextPrompt = queue.shift();
-	if (!nextPrompt) return;
-	promptQueue.set(channelId, queue);
-	savePromptQueue();
-	log(`[${channelId}] Processing queued prompt: ${nextPrompt.slice(0, 50)}...`);
-	try {
-		await sendToDiscord(
-			channel,
-			`📤 **Executing queued prompt:**\n${nextPrompt.length > 200 ? nextPrompt.slice(0, 200) + "..." : nextPrompt}`,
-			{ trackInSession: false }
-		);
-		await session.sendUserMessage(nextPrompt);
-	} catch (e) {
-		log(`[${channelId}] Error processing queue: ${e}`);
-	}
+	// Process the next queued prompt. Idle enqueues use the same drain (see
+	// dispatchQueuedPromptIfIdle); agent_end still owns the active-turn chain.
+	await dispatchNextQueuedPrompt(channelId, channel, session);
 }
 
 /**
@@ -3215,6 +3271,7 @@ async function main() {
 		// the recreated session's first output. Bounded: a stuck send is abandoned
 		// rather than blocking recovery.
 		await sendQueue.release(channelId, 10_000);
+		const disposedSession = discordSession.session;
 		sessionStore.dispose(channelId);
 		// The wedged turn never reached its agent_end cleanup, so its typing
 		// indicator would otherwise keep pulsing until Discord's own timeout.
@@ -3234,6 +3291,9 @@ async function main() {
 		// The wedged run's tool is gone with it; a stale count would otherwise
 		// block the next recovery for this channel.
 		inFlightToolCounts.delete(channelId);
+		// A queued-prompt claim on this dead session can never be released by its
+		// settle path. Drop it so the recreated session can dispatch prompts.
+		queuedPromptDispatches.forgetSession(channelId, disposedSession);
 		cronSubscribedSessions.delete(channelId); // keeper re-binds on its next pass
 
 		const recreated = await sessionStore.getOrCreate(channelId, sessionStore.getChannelName(channelId));
@@ -3307,6 +3367,74 @@ async function main() {
 			console.error("[discord] Shutdown failed - forcing exit:", error);
 			process.exit(1);
 		});
+	}
+
+	/**
+	 * Drain a freshly enqueued prompt when no turn exists to drain it later.
+	 *
+	 * The decision and the claim happen synchronously, so an `agent_end` that
+	 * fires while the /queue confirmation is being sent cannot make both paths
+	 * dispatch the same prompt. A `session-active` refusal starts one bounded
+	 * recheck loop: `waitForIdle()` for a real agent run, short polls for bash
+	 * and retry states, which emit no `agent_end` at all.
+	 */
+	async function dispatchQueuedPromptIfIdle(
+		channelId: string,
+		channel: DMChannel | TextChannel | NewsChannel,
+		discordSession: DiscordSession
+	): Promise<void> {
+		let decision = decideIdlePromptQueueDispatch({
+			modelActive: discordSession.isModelActive(),
+			parkedMessages: pendingMessages.forChannel(channelId).length,
+			recovering: recoveringChannels.has(channelId) || replaysInFlight.has(channelId),
+			dispatchInFlight: queuedPromptDispatches.inFlight(channelId, discordSession.session),
+		});
+		if (decision.dispatch) {
+			await dispatchNextQueuedPrompt(channelId, channel, discordSession.session);
+			return;
+		}
+		log(`[${channelId}] Queued prompt waits for ${decision.refusal}`);
+		if (!needsSettleRecheck(decision) || !queuedPromptSettleRechecks.tryBegin(channelId)) return;
+		void (async () => {
+			const deadline = Date.now() + QUEUED_PROMPT_SETTLE_RECHECK_MS;
+			let live = discordSession;
+			while (true) {
+				const remaining = deadline - Date.now();
+				const wait = decideRecheckWait({
+					decision,
+					runActive: live.session.isStreaming || live.session.isCompacting,
+					remainingMs: remaining,
+				});
+				if (wait === "stop") return;
+				try {
+					if (wait === "idle") {
+						await withTimeout(
+							live.session.waitForIdle(),
+							remaining,
+							`[${channelId}] queued prompt settle recheck`
+						);
+					} else {
+						await delay(Math.min(QUEUED_PROMPT_RECHECK_POLL_MS, remaining));
+					}
+				} catch {
+					return;
+				}
+				// The watchdog may have replaced the session while we waited.
+				const stored = sessionStore.get(channelId);
+				if (!stored) return; // recovery owns the queue from here
+				live = stored;
+				decision = decideIdlePromptQueueDispatch({
+					modelActive: live.isModelActive(),
+					parkedMessages: pendingMessages.forChannel(channelId).length,
+					recovering: recoveringChannels.has(channelId) || replaysInFlight.has(channelId),
+					dispatchInFlight: queuedPromptDispatches.inFlight(channelId, live.session),
+				});
+				if (decision.dispatch) {
+					await dispatchNextQueuedPrompt(channelId, channel, live.session);
+					return;
+				}
+			}
+		})().finally(() => queuedPromptSettleRechecks.finish(channelId));
 	}
 
 	async function handleMessage(
@@ -3598,6 +3726,13 @@ async function main() {
 			const position = promptQueue.get(channelId)!.length;
 			savePromptQueue();
 			await sendToDiscord(channel as DMChannel | TextChannel | NewsChannel, `📥 Prompt queued (#${position}): ${prompt.length > 100 ? prompt.slice(0, 100) + '...' : prompt}`);
+			// No turn means no agent_end to drain this prompt. Start it here when
+			// the channel is idle; an active turn keeps its existing drain.
+			await dispatchQueuedPromptIfIdle(
+				channelId,
+				channel as DMChannel | TextChannel | NewsChannel,
+				discordSession
+			);
 			return;
 		}
 
