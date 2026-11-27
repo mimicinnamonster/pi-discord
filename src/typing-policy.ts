@@ -1,22 +1,22 @@
 /**
  * Typing indicator policy.
  *
- * The indicator means "the main agent is thinking or writing". It must NOT mean
- * "a turn exists": while the main agent is blocked on a tool — and especially
- * while a subagent is doing the work — Discord should show nothing, so that a
- * silent indicator is a truthful signal that the bot is waiting on delegation.
+ * Invariant: the indicator is visible exactly while a turn is active.
  *
- * Hiding is delayed by ANTI_FLICKER_MS after a tool starts, and a tool that ends
- * inside that window cancels the pending hide, so a fast tool never blinks the
- * indicator off and on. The delay lives in the state machine (as a decision the
- * caller schedules), not in ad-hoc timers spread across the event handlers.
+ * The indicator is the user's only signal that the bot is busy. It used to be
+ * hidden for the whole duration of a tool call — a subagent, a build, a long bash
+ * command — on the theory that a silent indicator truthfully means "waiting on
+ * delegation". But a turn blocked on a tool is still an active run, and the SDK
+ * reports it as one (`isModelActive()` stays true until `agent_end`). With the
+ * indicator off, a long tool is indistinguishable from an idle bot: the user writes
+ * into what looks idle, the incoming-message path sees an active run, and the reply
+ * is "🛑 Interrupted by user" over work whose progress was never shown. Visibility
+ * is therefore derived from turn activity alone, and nothing hides it early.
  *
- * Subagent output must not re-enable typing: tool_execution_update and subagent
- * completion events map to `tool_activity`, which never shows.
+ * `toolsInFlight` is still tracked: a tool starting proves the turn is live even
+ * when the `agent_start` never reached this process (a re-subscribe after a
+ * recovered session, a session recreated mid-turn).
  */
-
-/** A tool that finishes inside this window does not hide the indicator at all. */
-export const TYPING_ANTI_FLICKER_MS = 1_500;
 
 export interface TypingState {
 	/** A turn is in progress: agent_start seen, agent_end not yet. */
@@ -25,12 +25,10 @@ export interface TypingState {
 	toolsInFlight: number;
 	/** Last applied visibility: true when the indicator is on. */
 	visible: boolean;
-	/** A delayed hide is armed for a tool that is still running. */
-	hidePending: boolean;
 }
 
 export function createTypingState(): TypingState {
-	return { turnActive: false, toolsInFlight: 0, visible: false, hidePending: false };
+	return { turnActive: false, toolsInFlight: 0, visible: false };
 }
 
 export type TypingEvent =
@@ -38,11 +36,11 @@ export type TypingEvent =
 	| { type: "turn_start" }
 	/** The main agent is producing output: message/text/thinking/compaction/retry. */
 	| { type: "generating" }
-	/** A tool (including a subagent call) started: the main agent is now blocked. */
+	/** A tool (including a subagent call) started: the agent run is still live. */
 	| { type: "tool_start" }
 	/** Tool-internal activity that must not change visibility (subagent output). */
 	| { type: "tool_activity" }
-	/** A tool finished; the main agent may resume writing. */
+	/** A tool finished; the turn continues unless it already ended. */
 	| { type: "tool_end" }
 	/** The turn is over (agent_end, abort, error, recovery, /stop). */
 	| { type: "turn_end" };
@@ -52,72 +50,50 @@ export type TypingAction = "show" | "hide" | "keep";
 export interface TypingDecision {
 	state: TypingState;
 	action: TypingAction;
-	/** Arm a hide this many ms from now; any later decision cancels it. */
-	hideAfterMs?: number;
 }
 
 export function decideTyping(previous: TypingState, event: TypingEvent): TypingDecision {
-	const state: TypingState = { ...previous };
-
 	switch (event.type) {
 		case "turn_start":
 			return {
-				state: { turnActive: true, toolsInFlight: 0, visible: true, hidePending: false },
+				state: { turnActive: true, toolsInFlight: 0, visible: true },
 				action: "show",
 			};
 
 		case "generating":
-			// Output from a tool or a subagent is not main-agent generation: while a
-			// tool is in flight (or about to hide) the indicator stays off.
-			if (!state.turnActive) {
-				return {
-					state: { turnActive: true, toolsInFlight: 0, visible: true, hidePending: false },
-					action: "show",
-				};
-			}
-			if (state.toolsInFlight > 0) {
-				return { state, action: "keep" };
-			}
-			state.visible = true;
-			state.hidePending = false;
-			return { state, action: "show" };
+			// Generation implies a turn, even when agent_start was missed.
+			return {
+				state: { ...previous, turnActive: true, visible: true },
+				action: "show",
+			};
 
-		case "tool_start": {
-			state.toolsInFlight += 1;
-			// Nothing to hide when the indicator is already off (nested tool), and a
-			// second parallel tool must not restart the anti-flicker window.
-			if (!state.visible || state.hidePending) {
-				return { state, action: "keep" };
-			}
-			state.hidePending = true;
-			return { state, action: "keep", hideAfterMs: TYPING_ANTI_FLICKER_MS };
-		}
+		case "tool_start":
+			// Re-assert rather than merely keep: a recovered session can observe its
+			// first tool without having seen the agent_start that opened the turn.
+			return {
+				state: {
+					...previous,
+					turnActive: true,
+					toolsInFlight: previous.toolsInFlight + 1,
+					visible: true,
+				},
+				action: "show",
+			};
 
 		case "tool_activity":
-			return { state, action: "keep" };
+			// Subagent output carries no visibility information of its own, and a late
+			// update after turn_end must not resurrect the indicator.
+			return { state: previous, action: "keep" };
 
 		case "tool_end": {
-			state.toolsInFlight = Math.max(0, state.toolsInFlight - 1);
-			if (state.toolsInFlight > 0) {
-				return { state, action: "keep" };
+			const toolsInFlight = Math.max(0, previous.toolsInFlight - 1);
+			if (!previous.turnActive) {
+				return { state: { ...previous, toolsInFlight, visible: false }, action: "hide" };
 			}
-			if (state.hidePending) {
-				// The tool finished inside the anti-flicker window: stay visible.
-				state.hidePending = false;
-				return { state, action: "keep" };
-			}
-			if (!state.turnActive) {
-				state.visible = false;
-				return { state, action: "hide" };
-			}
-			state.visible = true;
-			return { state, action: "show" };
+			return { state: { ...previous, toolsInFlight, visible: true }, action: "show" };
 		}
 
 		case "turn_end":
-			return {
-				state: { turnActive: false, toolsInFlight: 0, visible: false, hidePending: false },
-				action: "hide",
-			};
+			return { state: createTypingState(), action: "hide" };
 	}
 }
