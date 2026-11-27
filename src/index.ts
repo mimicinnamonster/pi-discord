@@ -194,6 +194,12 @@ function applyTypingEvent(channelId: string, event: TypingEvent): void {
 		typingManager.show(channelId, createTypingChannel(channelId));
 	} else if (decision.action === "hide") {
 		typingManager.hide(channelId);
+	} else if (decision.state.visible) {
+		// "keep" carries no visibility change, but a tool that only emits activity
+		// (subagent output) would otherwise never refresh the manager's dead-man
+		// timer and the indicator would go dark 30 minutes into the tool. show() is
+		// idempotent: already active, it only resets that timer, no REST call.
+		typingManager.show(channelId, createTypingChannel(channelId));
 	}
 }
 

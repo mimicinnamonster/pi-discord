@@ -128,6 +128,69 @@ describe("TypingManager", () => {
 		});
 	});
 
+	describe("dead-man timer (visibility must survive a long silent tool)", () => {
+		it("should stop typing after 30 minutes with no show() refresh", () => {
+			vi.useFakeTimers();
+			try {
+				typingManager.show("channel-1", mockChannel);
+				expect(typingManager.isTyping("channel-1")).toBe(true);
+
+				vi.advanceTimersByTime(30 * 60_000 + 1);
+				expect(typingManager.isTyping("channel-1")).toBe(false);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("should stay visible past 30 minutes when refreshed by show()", () => {
+			vi.useFakeTimers();
+			try {
+				// A tool that only emits update events reaches the manager as repeated
+				// show() calls (typing policy "keep" with visible state). Each one must
+				// reset the dead-man, so a 50-minute tool never goes dark.
+				typingManager.show("channel-1", mockChannel);
+				vi.advanceTimersByTime(25 * 60_000);
+				typingManager.show("channel-1", mockChannel);
+				vi.advanceTimersByTime(25 * 60_000);
+
+				expect(typingManager.isTyping("channel-1")).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("should refresh the dead-man without issuing an extra REST request", () => {
+			vi.useFakeTimers();
+			try {
+				typingManager.show("channel-1", mockChannel);
+				expect(mockChannel.triggerTyping).toHaveBeenCalledTimes(1);
+
+				// Refresh after the renewal timer has already fired a few times.
+				vi.advanceTimersByTime(14_000);
+				const before = (mockChannel.triggerTyping as ReturnType<typeof vi.fn>).mock.calls.length;
+				typingManager.show("channel-1", mockChannel);
+				expect(mockChannel.triggerTyping).toHaveBeenCalledTimes(before);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("should re-show a channel whose dead-man already fired", () => {
+			vi.useFakeTimers();
+			try {
+				typingManager.show("channel-1", mockChannel);
+				vi.advanceTimersByTime(30 * 60_000 + 1);
+				expect(typingManager.isTyping("channel-1")).toBe(false);
+
+				// A late "keep" must put the indicator back up, not stay dark.
+				typingManager.show("channel-1", mockChannel);
+				expect(typingManager.isTyping("channel-1")).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	describe("dispose()", () => {
 		it("should clear all active typing states", () => {
 			typingManager.show("channel-1", mockChannel);
