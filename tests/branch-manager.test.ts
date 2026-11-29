@@ -372,6 +372,28 @@ describe("Branch Manager Unit Tests", () => {
 			expect(meta.mainBranchTip).toBeNull();
 		});
 
+		it("records a user entry without advancing the tip before a reply exists", () => {
+			sm.addEntry(createMsg("root", null, "user", "first"));
+			sm.currentLeafId = "root";
+			sm.addEntry(createMsg("user-3", "root", "user", "third"));
+			sm.currentLeafId = "user-3";
+
+			expect(recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: sm,
+				leafBefore: "user-3",
+				discordMessageId: "msg-3",
+				isReply: false,
+				userEntryId: "user-3",
+				advanceTip: false,
+			})).toBe(true);
+
+			const meta = loadBranchMetadata(sessionDir, channelId);
+			expect(meta.discordMsgToPiEntryId.get("msg-3")).toBe("user-3");
+			expect(meta.mainBranchTip).toBeNull();
+		});
+
 		it("never makes a reply branch the main tip", () => {
 			sm.addEntry(createMsg("root", null, "user", "first"));
 			sm.currentLeafId = "root";

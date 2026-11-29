@@ -24,6 +24,10 @@ export interface PendingMessage {
 	authorName?: string;
 	/** Text content exactly as it will be sent to the agent. */
 	content: string;
+	/** Preserve reply branches across replay; absent means a main-branch message. */
+	isReply?: boolean;
+	/** Discord id of the message this one replied to; needed to re-branch on replay. */
+	parentDiscordMessageId?: string;
 	/** Epoch ms at which the message was parked. */
 	queuedAt: number;
 	/** Why the message could not go straight to the agent. */

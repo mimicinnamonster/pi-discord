@@ -40,6 +40,24 @@ describe("pending message store", () => {
 		expect(reloaded.forChannel("1518152817620029592")[0].discordMessageId).toBe("m-1");
 	});
 
+	it("preserves reply attribution across a restart", () => {
+		const path = tempStorePath();
+		createPendingMessageStore(path, { log: () => {} }).add(message({ isReply: true }));
+
+		const reloaded = createPendingMessageStore(path, { log: () => {} });
+		expect(reloaded.forChannel("1518152817620029592")[0].isReply).toBe(true);
+	});
+
+	it("preserves the reply parent id across a restart", () => {
+		const path = tempStorePath();
+		createPendingMessageStore(path, { log: () => {} }).add(
+			message({ isReply: true, parentDiscordMessageId: "parent-42" })
+		);
+
+		const reloaded = createPendingMessageStore(path, { log: () => {} });
+		expect(reloaded.forChannel("1518152817620029592")[0].parentDiscordMessageId).toBe("parent-42");
+	});
+
 	it("keeps messages parked until they are removed after delivery", () => {
 		const path = tempStorePath();
 		const store = createPendingMessageStore(path, { log: () => {} });

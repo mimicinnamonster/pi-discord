@@ -11,12 +11,34 @@
  * message for replay instead of delivering it into a contended session.
  */
 
+export type InternalSendOutcome =
+	| { kind: "settled" }
+	| { kind: "busy" }
+	| { kind: "rejected"; error: unknown };
+
+/**
+ * Resolve a gated internal send to the outcome callers act on.
+ *
+ * Only a settled send means the prompt reached the session. A contended slot
+ * or a rejected send must stay retryable, so neither counts as acceptance.
+ */
+export async function resolveInternalSend<T>(
+	outcome: Promise<{ acquired: true; value: T } | { acquired: false }>
+): Promise<InternalSendOutcome> {
+	try {
+		const result = await outcome;
+		return result.acquired ? { kind: "settled" } : { kind: "busy" };
+	} catch (error) {
+		return { kind: "rejected", error };
+	}
+}
+
 export interface ChannelDeliveryGate {
-	/** Wait indefinitely for this channel's turn and run `work` exclusively. */
-	run<T>(channelId: string, work: () => Promise<T>): Promise<T>;
 	/**
 	 * Wait at most `timeoutMs`; when the slot cannot be acquired in time the
-	 * result is `{ acquired: false }` and `work` is not called.
+	 * result is `{ acquired: false }` and `work` is not called. The slot is held
+	 * until `work` settles, so callers whose work can wedge must bound it
+	 * themselves (and cancel the underlying operation on timeout).
 	 */
 	tryRun<T>(
 		channelId: string,
@@ -52,17 +74,6 @@ export function createChannelDeliveryGate(): ChannelDeliveryGate {
 	}
 
 	return {
-		async run(channelId, work) {
-			const slot = nextSlot(channelId);
-			await slot.previous;
-			try {
-				return await work();
-			} finally {
-				slot.release();
-				cleanup(channelId, slot.chained);
-			}
-		},
-
 		async tryRun(channelId, timeoutMs, work) {
 			const slot = nextSlot(channelId);
 			const acquired = await Promise.race([

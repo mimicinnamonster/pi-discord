@@ -62,7 +62,7 @@ import { saveChannelThinkingMode, setThinkingModeEnabled, isThinkingModeEnabled,
 import { TypingManager, type TypingChannel } from "./typing-manager.ts";
 import { ChannelSendQueue, withTimeout } from "./send-queue.ts";
 import { createTypingState, decideTyping, isDelegationTool, type TypingEvent, type TypingState } from "./typing-policy.ts";
-import { createChannelDeliveryGate } from "./delivery-gate.ts";
+import { createChannelDeliveryGate, resolveInternalSend } from "./delivery-gate.ts";
 import { createDelegationFreshnessTracker } from "./subagent-freshness.ts";
 import { generateTokenStatsMessage } from "./token-stats.ts";
 import type { AgentSession, AgentSessionEvent, SessionMessageEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -120,6 +120,29 @@ function delay(ms: number): Promise<void> {
  * is what made /exit and every follow-up appear ignored.
  */
 const abortWaitTimeoutMs = Number(process.env.PI_DISCORD_ABORT_WAIT_MS) || 5_000;
+
+/** Acquisition/worst-case send budgets for prompts that are not user messages. */
+const INTERNAL_DELIVERY_GATE_WAIT_MS = 5_000;
+const INTERNAL_DELIVERY_TIMEOUT_MS = 30_000;
+
+/**
+ * Internal prompts (scheduled, /queue, orphan wake) must not hold a channel's
+ * delivery slot forever. On timeout the underlying run is cancelled so it cannot
+ * keep mutating the session tree after the slot is released.
+ */
+async function boundedInternalDelivery<T>(
+	channelId: string,
+	label: string,
+	send: () => Promise<T>,
+	cancel: () => void
+): Promise<T> {
+	try {
+		return await withTimeout(send(), INTERNAL_DELIVERY_TIMEOUT_MS, label);
+	} catch (error) {
+		cancel();
+		throw error;
+	}
+}
 
 /** How long /exit waits for a clean shutdown before forcing process exit. */
 const shutdownHardExitTimeoutMs = Number(process.env.PI_DISCORD_SHUTDOWN_TIMEOUT_MS) || 3_000;
@@ -929,23 +952,33 @@ function startSessionKeeper(deps: {
 
 			// Inject the prompt through the same per-channel slot as user messages;
 			// the cron subscription forwards the agent's response to Discord.
-			channelDeliveryGate.run(chId, async () => {
-				const leafBefore = discordSession.session.sessionManager.getLeafId();
-				await discordSession.session.sendUserMessage([{ type: "text", text: job.prompt }]);
-				recordDeliveredMessage({
-					sessionDir,
-					channelId: chId,
-					sessionManager: discordSession.session.sessionManager,
-					leafBefore,
-					isReply: false,
-				});
-			}).catch((err) => {
-				console.error(`[discord] Failed to deliver scheduled prompt ${job.id}:`, err);
-				// Delivery failed — roll lastRun back so the next tick retries.
-				updateScheduledJob(job.id, { lastStatus: "error", lastRun: job.lastRun, nextRun: job.nextRun });
-			}).finally(() => {
-				catchupInFlight.delete(job.id);
-			});
+			void (async () => {
+				try {
+					const outcome = await channelDeliveryGate.tryRun(chId, INTERNAL_DELIVERY_GATE_WAIT_MS, async () => {
+						const leafBefore = discordSession.session.sessionManager.getLeafId();
+						await boundedInternalDelivery(
+							chId,
+							`scheduled prompt ${job.id}`,
+							() => discordSession.session.sendUserMessage([{ type: "text", text: job.prompt }]),
+							() => { void discordSession.abortModelActivities().catch(() => {}); }
+						);
+						recordDeliveredMessage({
+							sessionDir,
+							channelId: chId,
+							sessionManager: discordSession.session.sessionManager,
+							leafBefore,
+							isReply: false,
+						});
+					});
+					if (!outcome.acquired) throw new Error("delivery slot busy");
+				} catch (err) {
+					console.error(`[discord] Failed to deliver scheduled prompt ${job.id}:`, err);
+					// Delivery failed — roll lastRun back so the next tick retries.
+					updateScheduledJob(job.id, { lastStatus: "error", lastRun: job.lastRun, nextRun: job.nextRun });
+				} finally {
+					catchupInFlight.delete(job.id);
+				}
+			})();
 		}
 	}
 
@@ -1419,15 +1452,22 @@ async function dispatchNextQueuedPrompt(
 	// the same UUID, so only instance identity survives a watchdog teardown.
 	const sessionToken: object = session;
 	queuedPromptDispatches.claim(channelId, sessionToken);
+	let sendAccepted = false;
 	try {
 		await sendToDiscord(
 			channel,
 			`📤 **Executing queued prompt:**\n${nextPrompt.length > 200 ? nextPrompt.slice(0, 200) + "..." : nextPrompt}`,
 			{ trackInSession: false }
 		);
-		await channelDeliveryGate.run(channelId, async () => {
+		const outcome = await channelDeliveryGate.tryRun(channelId, INTERNAL_DELIVERY_GATE_WAIT_MS, async () => {
 			const leafBefore = session.sessionManager.getLeafId();
-			await session.sendUserMessage(nextPrompt);
+			await boundedInternalDelivery(
+				channelId,
+				"queued prompt",
+				() => session.sendUserMessage(nextPrompt),
+				() => { void session.abort().catch(() => {}); }
+			);
+			sendAccepted = true;
 			recordDeliveredMessage({
 				sessionDir,
 				channelId,
@@ -1436,7 +1476,15 @@ async function dispatchNextQueuedPrompt(
 				isReply: false,
 			});
 		});
+		if (!outcome.acquired) throw new Error("delivery slot busy");
 	} catch (e) {
+		// A claimed prompt that never reached the session must stay in the durable
+		// queue; logging alone silently dropped it on a busy or wedged channel.
+		if (!sendAccepted) {
+			queue.unshift(nextPrompt);
+			promptQueue.set(channelId, queue);
+			savePromptQueue();
+		}
 		log(`[${channelId}] Error processing queue: ${e}`);
 	} finally {
 		queuedPromptDispatches.release(channelId, sessionToken);
@@ -1604,8 +1652,40 @@ function subscribeToSession(
 				break;
 			}
 
-			case "message_end":
+				case "message_end":
+				if (event.message.role === "user") {
+					// The SDK emits message_end before persisting; yielding once lets the
+					// user entry become the leaf. Record its id immediately, so Discord
+					// attribution survives even if this turn never produces a reply.
+					await Promise.resolve();
+					if (lastDiscordMessageId) {
+						const userEntryId = session.sessionManager.getLeafId();
+						if (userEntryId) {
+							recordDeliveredMessage({
+								sessionDir,
+								channelId,
+								sessionManager: session.sessionManager,
+								leafBefore: userEntryId,
+								discordMessageId: lastDiscordMessageId,
+								isReply: lastMessageIsReply,
+								userEntryId,
+								advanceTip: false,
+							});
+						}
+						log(`[${channelId}] Tracked user message ${lastDiscordMessageId} → Pi entry ${userEntryId}`);
+					}
+					pendingDiscordMsgId = undefined;
+					break;
+				}
 				if (event.message.role === "assistant") {
+					if (delegationFreshness.isTurnSuppressed(channelId)) {
+						// This turn's detached result arrived after newer user messages.
+						// Its output is stale, so do not present it as the current answer.
+						log(`[${channelId}] Suppressing stale turn output after delegated result`);
+						responseBuffer.length = 0;
+						thinkingBuffer.length = 0;
+						break;
+					}
 					// Send thinking only once when complete (not streaming)
 					const fullThinking = thinkingBuffer.join("");
 					const outputSettings = getOutputSettings(channelId);
@@ -1679,11 +1759,20 @@ function subscribeToSession(
 
 			case "tool_execution_end":
 				log(`[${channelId}] Tool ended: ${event.toolName} (error: ${event.isError})`);
-				if (isDelegationTool(event.toolName) && delegationFreshness.isStaleResult(channelId, event.toolCallId)) {
-					log(
-						`[${channelId}] Delegation ${event.toolCallId} finished after newer user messages - ` +
-							`its result is stale and needs parent reconciliation before use`
-					);
+				let staleDelegation = false;
+				if (isDelegationTool(event.toolName)) {
+					staleDelegation = delegationFreshness.isStaleResult(channelId, event.toolCallId);
+					if (staleDelegation) {
+						// A detached result from an interrupted turn must not be presented
+						// as current. Suppress the rest of that turn until a newer user
+						// message starts; the branch gate keeps its entries off the live path.
+						delegationFreshness.suppressTurn(channelId);
+						log(
+							`[${channelId}] Delegation ${event.toolCallId} finished after newer user messages - ` +
+								`stale result suppressed until the next user message`
+						);
+					}
+					delegationFreshness.forgetDelegationResult(channelId, event.toolCallId);
 				}
 				inFlightToolCounts.set(channelId, Math.max(0, (inFlightToolCounts.get(channelId) ?? 0) - 1));
 				// Turn continues after the tool (more LLM calls may follow).
@@ -1692,7 +1781,7 @@ function subscribeToSession(
 				});
 				const outputSettings = getOutputSettings(channelId);
 				if (event.isError) {
-					if (!outputSettings.hideTools) {
+					if (!staleDelegation && !outputSettings.hideTools) {
 						const result = escapeForCodeBlock(JSON.stringify(event.result, null, 2));
 						sendToDiscord(channel, `⚠️ Tool execution failed\n\`\`\`json\n${result}\n\`\`\``, { trackInSession: true, type: "tool-error" }).catch(() => {});
 					}
@@ -1701,13 +1790,13 @@ function subscribeToSession(
 						// The MODEL changed its own thinking level via the `thinkingmode`
 						// tool. Post a dedicated notification, gated by `/hide
 						// thinkingmode` (separate from general tool/thinking output).
-						if (!outputSettings.hideThinkingMode) {
+						if (!staleDelegation && !outputSettings.hideThinkingMode) {
 							const level = session?.thinkingLevel ?? "off";
 							sendToDiscord(channel, `🧠 The model changed the thinking level to **${level}** for this channel.`, { trackInSession: true, type: "tool-success" }).catch(() => {});
 						}
 					} else {
 						// Send success result for tools like 'remember'
-						if (!outputSettings.hideTools && typeof event.result === 'string' && event.result.startsWith('✅')) {
+						if (!staleDelegation && !outputSettings.hideTools && typeof event.result === 'string' && event.result.startsWith('✅')) {
 							sendToDiscord(channel, event.result, { trackInSession: true, type: "tool-success" }).catch(() => {});
 						}
 					}
@@ -2624,15 +2713,11 @@ async function main() {
 	}
 
 	/**
-	 * How long a wake prompt is given to be handed to the session before the wake is
-	 * recorded as sent.
-	 *
-	 * `sendUserMessage()` resolves only when the whole run settles, and the run this
-	 * wake exists for is the one that never settled — awaiting it would hang the
-	 * sweep. Acceptance is what matters here: a rejection is detectable immediately,
-	 * and anything else means the prompt is in the session.
+	 * A wake is recorded only after its gated send actually settles. Internal sends
+	 * are bounded (gate acquisition plus send timeout), so awaiting the outcome
+	 * cannot wedge the sweep while still distinguishing a real delivery from a
+	 * busy slot or a rejected send that must be retried.
 	 */
-	const ORPHAN_WAKE_ACCEPT_MS = 2_000;
 
 	/** How far back the sweep looks for a channel transcript worth inspecting. */
 	const ORPHAN_SCAN_LOOKBACK_MS = 48 * 60 * 60_000;
@@ -2767,25 +2852,29 @@ async function main() {
 
 		// An orphan wake is an internal prompt, but it still appends to the same
 		// tree, so it uses the same slot and metadata helper as user messages.
-		const sendOutcome = channelDeliveryGate.run(channelId, async () => {
-			const leafBefore = discordSession.session.sessionManager.getLeafId();
-			await discordSession.session.sendUserMessage(prompt);
-			recordDeliveredMessage({
-				sessionDir,
-				channelId,
-				sessionManager: discordSession.session.sessionManager,
-				leafBefore,
-				isReply: false,
-			});
-		}).then(
-			() => ({ kind: "settled" as const }),
-			(error: unknown) => ({ kind: "rejected" as const, error })
+		const acceptance = await resolveInternalSend(
+			channelDeliveryGate.tryRun(channelId, INTERNAL_DELIVERY_GATE_WAIT_MS, async () => {
+				const leafBefore = discordSession.session.sessionManager.getLeafId();
+				await boundedInternalDelivery(
+					channelId,
+					"orphan wake prompt",
+					() => discordSession.session.sendUserMessage(prompt),
+					() => { void discordSession.abortModelActivities().catch(() => {}); }
+				);
+				recordDeliveredMessage({
+					sessionDir,
+					channelId,
+					sessionManager: discordSession.session.sessionManager,
+					leafBefore,
+					isReply: false,
+				});
+			})
 		);
-		const acceptance = await Promise.race([
-			sendOutcome,
-			new Promise<{ kind: "pending" }>((finish) => setTimeout(() => finish({ kind: "pending" }), ORPHAN_WAKE_ACCEPT_MS)),
-		]);
 
+		if (acceptance.kind === "busy") {
+			log(`[watchdog] ${channelId} orphan completion wake deferred: delivery slot busy`);
+			return false;
+		}
 		if (acceptance.kind === "rejected") {
 			// Nothing was queued, so the next sweep retries instead of marking it done.
 			console.error(
@@ -2793,7 +2882,6 @@ async function main() {
 			);
 			return false;
 		}
-
 		const key = recheck.key ?? decision.key;
 		if (key) orphanWakes.mark(key);
 		console.warn(
@@ -2945,6 +3033,17 @@ async function main() {
 		return { cleared: partition.total, refusal: null };
 	}
 
+	/** Branch a replay into the pi entry its Discord parent replied to. */
+	function replayBranchToEntry(session: DiscordSession, entryId: string): boolean {
+		try {
+			session.session.sessionManager.branch(entryId);
+			session.session.agent.state.messages = session.session.sessionManager.buildSessionContext().messages;
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	/**
 	 * Re-send messages parked while the channel was draining background subagent
 	 * work (see src/pending-messages.ts) now that the blocking run is gone.
@@ -3047,23 +3146,36 @@ async function main() {
 					async () => {
 						if (discordSession.isModelActive()) return { kind: "active" as const };
 						const subscription = sessionSubscriptions.get(channelId);
-						subscription?.setPendingDiscordMessageId(entry.discordMessageId, false);
+						const isReply = !!entry.isReply;
+						if (isReply && entry.parentDiscordMessageId) {
+							const parentId = loadBranchMetadata(sessionDir, channelId).discordMsgToPiEntryId.get(
+								entry.parentDiscordMessageId
+							);
+							if (parentId && replayBranchToEntry(discordSession, parentId)) {
+								log(`[${channelId}] Replay branched to reply parent ${parentId}`);
+							}
+						}
+						subscription?.setPendingDiscordMessageId(entry.discordMessageId, isReply);
 						const leafBefore = discordSession.session.sessionManager.getLeafId();
-						// Delivery, not turn completion, decides whether the entry is done. The SDK's
-						// sendUserMessage() resolves only when the whole run settles, and a run can
-						// wedge AFTER its final assistant message - the exact failure this replay
-						// exists for. Record branch metadata when the run settles, not on the
-						// early delivery event (the leaf may still be the bare user entry).
-						const sendOutcome = discordSession.session.sendUserMessage(entry.content).then(
+						let recordMetadata = true;
+						const record = () => {
+							if (!recordMetadata) return;
+							recordMetadata = false;
+							recordDeliveredMessage({
+								sessionDir,
+								channelId,
+								sessionManager: discordSession.session.sessionManager,
+								leafBefore,
+								discordMessageId: entry.discordMessageId,
+								isReply,
+							});
+						};
+						// Delivery and metadata recording both complete while the gate is held.
+						// A late settle must not write metadata after another prompt has
+						// branched: the bounded wait closes that window below.
+						const sendSettled = discordSession.session.sendUserMessage(entry.content).then(
 							() => {
-								recordDeliveredMessage({
-									sessionDir,
-									channelId,
-									sessionManager: discordSession.session.sessionManager,
-									leafBefore,
-									discordMessageId: entry.discordMessageId,
-									isReply: false,
-								});
+								record();
 								return { kind: "settled" as const };
 							},
 							(error: unknown) => ({ kind: "rejected" as const, error })
@@ -3071,11 +3183,21 @@ async function main() {
 						const delivered = subscription?.waitForUserMessageDelivered(
 							entry.discordMessageId,
 							REPLAY_DELIVERY_TIMEOUT_MS
-						);
-						return await Promise.race([
-							sendOutcome,
-							...(delivered ? [delivered.then((ok) => ({ kind: "delivered" as const, ok }))] : []),
-						]);
+						) ?? Promise.resolve(true);
+						try {
+							const [sendResult, deliveryOk] = await withTimeout(
+								Promise.all([sendSettled, delivered]),
+								REPLAY_DELIVERY_TIMEOUT_MS,
+								`replay ${entry.discordMessageId}`
+							);
+							if (!deliveryOk) return { kind: "delivered" as const, ok: false };
+							return sendResult;
+						} catch (error) {
+							// The user mapping is recorded when its message_end event fires. Never
+							// write a guessed mapping here: on a timeout the user entry may still
+							// be the leaf, which would make the parent look like the sent message.
+							return { kind: "timeout" as const, error };
+						}
 					}
 				);
 				if (!gateOutcome.acquired) {
@@ -3089,9 +3211,19 @@ async function main() {
 					break;
 				}
 				if (outcome.kind === "rejected") {
-					// Nothing was queued: leave it parked and stop this sweep so a failing
-					// session is not hammered with the rest of the backlog.
+					// The user entry may already have removed the durable copy on delivery.
+					// Restore it so a rejected send cannot silently lose the message.
+					pendingMessages.add({ ...entry, reason: "replay-rejected" });
 					log(`[${channelId}] Replay failed for ${entry.discordMessageId} (stays parked): ${outcome.error}`);
+					break;
+				}
+				if (outcome.kind === "timeout") {
+					// The run neither settled nor confirmed delivery in the bounded window.
+					// No metadata was written outside the gate, so a later sweep can retry.
+					log(
+						`[${channelId}] Replay: ${entry.discordMessageId} timed out after ` +
+							`${REPLAY_DELIVERY_TIMEOUT_MS}ms - stays parked (${outcome.error})`
+					);
 					break;
 				}
 				if (outcome.kind === "delivered" && !outcome.ok) {
@@ -3620,7 +3752,9 @@ async function main() {
 						authorId: message.author?.id,
 						authorName: message.author?.username,
 						content: message.content ?? "",
+						isReply: !!message.reference,
 						queuedAt: Date.now(),
+						parentDiscordMessageId: message.reference?.messageId,
 						reason: "recovery-failed",
 					});
 				}
@@ -4556,7 +4690,9 @@ async function main() {
 				authorId: message.author?.id,
 				authorName: message.author?.username,
 				content: parkedText,
+				isReply: !!message.reference,
 				queuedAt: Date.now(),
+				parentDiscordMessageId: message.reference?.messageId,
 				reason,
 			});
 			return true;
@@ -4637,7 +4773,9 @@ async function main() {
 						authorId: message.author?.id,
 						authorName: message.author?.username,
 						content: message.content ?? "",
+						isReply: !!message.reference,
 						queuedAt: Date.now(),
+						parentDiscordMessageId: message.reference?.messageId,
 						reason: "send-failed",
 					});
 				}
