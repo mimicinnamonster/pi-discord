@@ -23,6 +23,11 @@ export interface StuckRunDecisionInput {
 	 * Sync subagent tool calls currently executing in this channel. A sync child
 	 * emits no session event for its whole duration, so this is the only signal
 	 * that silence is work rather than a wedge.
+	 *
+	 * Callers must pass only calls young enough to still be running (see
+	 * liveToolCallCount in src/index.ts): a call whose `tool_execution_end` was
+	 * lost would otherwise refuse recovery for this channel forever, which is how
+	 * a long tool used to make a channel both silent-looking and unrecoverable.
 	 */
 	inFlightToolCount: number;
 	/** Sync subagent tool calls currently executing: a live child process is work. */

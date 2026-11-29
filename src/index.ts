@@ -62,6 +62,8 @@ import { saveChannelThinkingMode, setThinkingModeEnabled, isThinkingModeEnabled,
 import { TypingManager, type TypingChannel } from "./typing-manager.ts";
 import { ChannelSendQueue, withTimeout } from "./send-queue.ts";
 import { createTypingState, decideTyping, isDelegationTool, type TypingEvent, type TypingState } from "./typing-policy.ts";
+import { TurnEpochs } from "./turn-epoch.ts";
+import { InFlightTools } from "./in-flight-tools.ts";
 import { createChannelDeliveryGate, resolveInternalSend } from "./delivery-gate.ts";
 import { createDelegationFreshnessTracker } from "./subagent-freshness.ts";
 import { generateTokenStatsMessage } from "./token-stats.ts";
@@ -201,49 +203,33 @@ const sendQueue = new ChannelSendQueue((message) => log(message));
 // Typing indicator policy wiring
 // ============================================================================
 /**
- * Per-channel typing state, so the indicator means "the main agent is working"
- * rather than "a turn exists". See src/typing-policy.ts for the decision table.
+ * Per-channel typing state. The indicator is visible exactly while a turn is
+ * active, so it can never disagree with what the session reports as busy. See
+ * src/typing-policy.ts for the decision table.
  */
 const typingStates = new Map<string, TypingState>();
-const typingHideTimers = new Map<string, NodeJS.Timeout>();
-
-function clearPendingTypingHide(channelId: string): void {
-	const timer = typingHideTimers.get(channelId);
-	if (!timer) return;
-	clearTimeout(timer);
-	typingHideTimers.delete(channelId);
-}
 
 /** Applies one typing-relevant event and the visibility it implies. */
 function applyTypingEvent(channelId: string, event: TypingEvent): void {
 	const previous = typingStates.get(channelId) ?? createTypingState();
 	const decision = decideTyping(previous, event);
 
-	clearPendingTypingHide(channelId);
-	if (decision.hideAfterMs !== undefined) {
-		const timer = setTimeout(() => {
-			typingHideTimers.delete(channelId);
-			const state = typingStates.get(channelId);
-			if (!state) return;
-			state.visible = false;
-			state.hidePending = false;
-			typingManager.hide(channelId);
-		}, decision.hideAfterMs);
-		timer.unref?.();
-		typingHideTimers.set(channelId, timer);
-	}
-
 	typingStates.set(channelId, decision.state);
 	if (decision.action === "show") {
 		typingManager.show(channelId, createTypingChannel(channelId));
 	} else if (decision.action === "hide") {
 		typingManager.hide(channelId);
+	} else if (decision.state.visible) {
+		// "keep" carries no visibility change, but a tool that only emits activity
+		// (subagent output) would otherwise never refresh the manager's dead-man
+		// timer and the indicator would go dark 30 minutes into the tool. show() is
+		// idempotent: already active, it only resets that timer, no REST call.
+		typingManager.show(channelId, createTypingChannel(channelId));
 	}
 }
 
 /** Drops per-channel typing state (session recreated, shutdown). */
 function resetTypingState(channelId: string): void {
-	clearPendingTypingHide(channelId);
 	typingStates.delete(channelId);
 }
 
@@ -297,10 +283,17 @@ const lastSdkEventAt = new Map<string, number>();
 // so recovery needs REQUIRED_CONFIRMING_SWEEPS silent sweeps in a row.
 const stuckRunConfirmations = new Map<string, number>();
 
-// Tool calls currently executing per channel (tool_execution_start -> end). A
-// running tool emits no session event, so silence during one is work, not a
-// wedge — the sweep refuses recovery while this is non-zero.
-const inFlightToolCounts = new Map<string, number>();
+// Turn epochs per channel, so end-of-turn work (hide typing, drain the queue) runs
+// for the turn that actually ended. An interrupt makes the SDK emit the aborted
+// run's agent_end late, possibly after the next turn started. See src/turn-epoch.ts.
+const turnEpochs = new TurnEpochs();
+
+// Tool calls currently executing per channel. A running tool emits no session
+// event, so silence during one is work, not a wedge. Tracked by tool-call id, and
+// aged out past the watchdog threshold, so a lost `tool_execution_end` can neither
+// latch the channel as busy nor make it unrecoverable. See src/in-flight-tools.ts.
+const inFlightTools = new InFlightTools();
+
 
 /**
  * Epoch ms of the terminal assistant message that ended this channel's turn.
@@ -342,9 +335,22 @@ const interruptLivenessMutedUntil = new Map<string, number>();
 /** How long an issued interrupt may keep muting liveness stamps. */
 const INTERRUPT_LIVENESS_MUTE_MS = 30_000;
 
+/**
+ * How long after an interrupt its delayed `agent_end` may still be recognised.
+ *
+ * The aborted run's end lands while the next turn is running only when the bounded
+ * abort wait expired and the message was delivered anyway — seconds to minutes later,
+ * not hours. Past this window the mark describes an end that never arrived, so a
+ * later turn's end must be treated as its own rather than suppressed.
+ */
+const INTERRUPT_STALE_END_WINDOW_MS = 5 * 60_000;
+
 /** Record that we asked this channel's session to abort. */
 function noteInterruptIssued(channelId: string): void {
 	interruptLivenessMutedUntil.set(channelId, Date.now() + INTERRUPT_LIVENESS_MUTE_MS);
+	// The aborted run's agent_end lands late, possibly after the next turn started.
+	// Record the turn we are interrupting so that end can be recognised as stale.
+	turnEpochs.noteInterrupt(channelId);
 }
 
 /** Whether an event right now would be our own interrupt landing rather than work. */
@@ -1510,9 +1516,9 @@ async function finishChannelTurn(
 	session: AgentSession,
 	typing: TypingManager
 ): Promise<void> {
-	// A finished turn cannot still hold a tool: drop the count so a lost
+	// A finished turn cannot still hold a tool: drop the calls so a lost
 	// tool_execution_end can never disable the watchdog for this channel.
-	inFlightToolCounts.delete(channelId);
+	inFlightTools.drop(channelId);
 	terminalMessageAt.delete(channelId);
 	stallRefusalStreaks.delete(channelId);
 	// Agent turn fully finished — stop typing until the next user message
@@ -1601,7 +1607,8 @@ function subscribeToSession(
 			case "agent_start":
 				log(`[${channelId}] Agent starting...`);
 				// A new turn cannot inherit a tool from the previous one.
-				inFlightToolCounts.delete(channelId);
+				inFlightTools.drop(channelId);
+				turnEpochs.begin(channelId);
 				responseBuffer.length = 0;
 				// Main agent is working again: a turn starts here.
 				applyTypingEvent(channelId, { type: "turn_start" });
@@ -1732,9 +1739,9 @@ function subscribeToSession(
 				if (isDelegationTool(event.toolName)) {
 					delegationFreshness.noteDelegationStart(channelId, event.toolCallId);
 				}
-				// Counted for the stale-run watchdog: a tool emits nothing until it
-				// ends, so a long build must not read as a wedged run.
-				inFlightToolCounts.set(channelId, (inFlightToolCounts.get(channelId) ?? 0) + 1);
+				// Tracked for the stale-run watchdog: a tool emits nothing until it ends,
+				// so a long build must not read as a wedged run.
+				inFlightTools.start(channelId, event.toolCallId);
 				// Skip sending (and index tracking) when tools are hidden
 				if (!getOutputSettings(channelId).hideTools) {
 					const args = escapeForCodeBlock(JSON.stringify(event.args, null, 2));
@@ -1743,17 +1750,15 @@ function subscribeToSession(
 					sessionMessageIndex.set(channelId, currentIdx);
 					sendToDiscord(channel, `🔧 Running \`${event.toolName}\`\n\`\`\`json\n${args}\n\`\`\``, { trackInSession: true, type: "tool" }).catch(() => {});
 				}
-				// Ordinary tools hide the indicator after the anti-flicker grace.
-				// Delegation keeps it visible: the bot is still working, and minutes
-				// of silence invite interrupts that abort the parent turn.
-				applyTypingEvent(channelId, {
-					type: isDelegationTool(event.toolName) ? "delegation_start" : "tool_start",
-				});
+				// The turn is still running while the agent is blocked on this tool
+				// (including a subagent call), so the indicator stays visible.
+				applyTypingEvent(channelId, { type: "tool_start" });
 				break;
 			}
 
 			case "tool_execution_update":
-				// Tool/subagent output is NOT main-agent work: it must not re-enable typing.
+				// Carries no visibility information of its own: the turn's own events
+				// own the indicator.
 				applyTypingEvent(channelId, { type: "tool_activity" });
 				break;
 
@@ -1774,11 +1779,9 @@ function subscribeToSession(
 					}
 					delegationFreshness.forgetDelegationResult(channelId, event.toolCallId);
 				}
-				inFlightToolCounts.set(channelId, Math.max(0, (inFlightToolCounts.get(channelId) ?? 0) - 1));
+				inFlightTools.end(channelId, event.toolCallId);
 				// Turn continues after the tool (more LLM calls may follow).
-				applyTypingEvent(channelId, {
-					type: isDelegationTool(event.toolName) ? "delegation_end" : "tool_end",
-				});
+				applyTypingEvent(channelId, { type: "tool_end" });
 				const outputSettings = getOutputSettings(channelId);
 				if (event.isError) {
 					if (!staleDelegation && !outputSettings.hideTools) {
@@ -1804,6 +1807,14 @@ function subscribeToSession(
 				break;
 
 			case "agent_end":
+				// A turn started after our interrupt, so this end belongs to the run we
+				// aborted. Its end-of-turn work would blank the live turn's typing
+				// indicator for the rest of that turn, and drain a queue the live turn
+				// owns — the state a user reads as "idle bot" and then interrupts again.
+				if (turnEpochs.consumeSupersededEnd(channelId, INTERRUPT_STALE_END_WINDOW_MS)) {
+					log(`[${channelId}] Ignoring stale agent_end from the interrupted turn`);
+					break;
+				}
 				log(`[${channelId}] Agent ended`);
 				// Capture assistant entry NOW (synchronous, all messages appended)
 				// The .then() callback will use this to track bot response Discord msg IDs
@@ -2662,7 +2673,7 @@ async function main() {
 			idleMs: Date.now() - (lastSdkEventAt.get(channelId) ?? Date.now()),
 			thresholdMs: stuckRunThresholdMs,
 			hasPendingBackgroundWork: work.async,
-			inFlightToolCount: inFlightToolCounts.get(channelId) ?? 0,
+			inFlightToolCount: inFlightTools.liveCount(channelId, stuckRunThresholdMs),
 			hasActiveSubagentWork: work.sync,
 			priorConfirmations: 0,
 		});
@@ -3308,7 +3319,7 @@ async function main() {
 			idleMs: Date.now() - (lastSdkEventAt.get(channelId) ?? Date.now()),
 			thresholdMs: stuckRunThresholdMs,
 			hasPendingBackgroundWork: work.async,
-			inFlightToolCount: inFlightToolCounts.get(channelId) ?? 0,
+			inFlightToolCount: inFlightTools.liveCount(channelId, stuckRunThresholdMs),
 			hasActiveSubagentWork: work.sync,
 			priorConfirmations: stuckRunConfirmations.get(channelId) ?? 0,
 		});
@@ -3343,7 +3354,7 @@ async function main() {
 			msSinceTerminalMessage: terminalAt === undefined ? undefined : Date.now() - terminalAt,
 			eventSinceTerminal:
 				terminalAt !== undefined && (lastSdkEventAt.get(channelId) ?? 0) > terminalAt,
-			inFlightToolCount: inFlightToolCounts.get(channelId) ?? 0,
+			inFlightToolCount: inFlightTools.liveCount(channelId, stuckRunThresholdMs),
 			// Async subagent children run detached (own process group), so they are
 			// neither a tool in flight nor a child of this process: only the gate
 			// accounting can see that a drain is legitimately still waiting — and that
@@ -3500,9 +3511,10 @@ async function main() {
 		terminalMessageAt.delete(channelId);
 		stallRefusalStreaks.delete(channelId);
 		interruptLivenessMutedUntil.delete(channelId);
-		// The wedged run's tool is gone with it; a stale count would otherwise
+		// The wedged run's tool is gone with it; a stale call would otherwise
 		// block the next recovery for this channel.
-		inFlightToolCounts.delete(channelId);
+		inFlightTools.drop(channelId);
+		turnEpochs.clear(channelId);
 		// A queued-prompt claim on this dead session can never be released by its
 		// settle path. Drop it so the recreated session can dispatch prompts.
 		queuedPromptDispatches.forgetSession(channelId, disposedSession);

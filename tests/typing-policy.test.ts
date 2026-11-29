@@ -3,7 +3,6 @@ import {
 	createTypingState,
 	decideTyping,
 	isDelegationTool,
-	TYPING_ANTI_FLICKER_MS,
 	type TypingEvent,
 	type TypingState,
 } from "../src/typing-policy.ts";
@@ -12,26 +11,21 @@ import {
 function run(events: TypingEvent[], start: TypingState = createTypingState()) {
 	let state = start;
 	const actions: string[] = [];
-	let hideAfterMs: number | undefined;
 	for (const event of events) {
 		const decision = decideTyping(state, event);
 		state = decision.state;
 		actions.push(decision.action);
-		if (decision.hideAfterMs !== undefined) hideAfterMs = decision.hideAfterMs;
 	}
-	return { state, actions, hideAfterMs };
-}
-
-/** Simulates the caller's timer firing: the indicator is now hidden. */
-function afterHideTimerFires(state: TypingState): TypingState {
-	return { ...state, visible: false, hidePending: false };
+	return { state, actions };
 }
 
 describe("typing policy", () => {
-	it("recognizes delegation tools", () => {
-		expect(isDelegationTool("subagent")).toBe(true);
-		expect(isDelegationTool("schedule_prompt")).toBe(true);
-		expect(isDelegationTool("bash")).toBe(false);
+	describe("delegation tools", () => {
+		it("recognizes delegation tools", () => {
+			expect(isDelegationTool("subagent")).toBe(true);
+			expect(isDelegationTool("schedule_prompt")).toBe(true);
+			expect(isDelegationTool("bash")).toBe(false);
+		});
 	});
 
 	describe("main agent generation", () => {
@@ -56,91 +50,61 @@ describe("typing policy", () => {
 		});
 	});
 
-	describe("waiting on tools and subagents", () => {
-		it("arms the anti-flicker hide when an ordinary tool starts", () => {
-			const { state, actions, hideAfterMs } = run([
-				{ type: "turn_start" },
-				{ type: "tool_start" },
-			]);
-			expect(actions).toEqual(["show", "keep"]);
-			expect(hideAfterMs).toBe(TYPING_ANTI_FLICKER_MS);
-			expect(state.hidePending).toBe(true);
+	describe("busy on tools", () => {
+		it("keeps the indicator visible while a tool runs", () => {
+			const { state, actions } = run([{ type: "turn_start" }, { type: "tool_start" }]);
+			expect(actions).toEqual(["show", "show"]);
+			expect(state.visible).toBe(true);
 			expect(state.toolsInFlight).toBe(1);
 		});
 
-		it("keeps the indicator visible throughout a delegated subagent run", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const delegated = decideTyping(started, { type: "delegation_start" });
-			expect(delegated.action).toBe("show");
-			expect(delegated.state.visible).toBe(true);
-			expect(delegated.state.hidePending).toBe(false);
-
-			const resumed = decideTyping(delegated.state, { type: "delegation_end" });
-			expect(resumed.action).toBe("show");
-			expect(resumed.state.visible).toBe(true);
+		it("stays visible for the whole tool, however long it takes", () => {
+			// A turn blocked on a tool is an active run. Hiding the indicator here is
+			// what made a long subagent look like an idle bot, so that the user's next
+			// message arrived as an interrupt over invisible work.
+			const toolStarted = run([{ type: "turn_start" }, { type: "tool_start" }]).state;
+			const midTool = decideTyping(toolStarted, { type: "tool_activity" });
+			expect(midTool.action).toBe("keep");
+			expect(midTool.state.visible).toBe(true);
 		});
 
-		it("reveals a delegated run even if an ordinary tool had hidden the indicator", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const hidden = afterHideTimerFires(decideTyping(started, { type: "tool_start" }).state);
-			const delegated = decideTyping(hidden, { type: "delegation_start" });
-			expect(delegated.action).toBe("show");
-			expect(delegated.state.visible).toBe(true);
+		it("re-asserts the indicator when a tool starts without an observed agent_start", () => {
+			// A recovered or re-subscribed session can see its first tool without
+			// having seen the agent_start that opened the turn.
+			const decision = decideTyping(createTypingState(), { type: "tool_start" });
+			expect(decision.action).toBe("show");
+			expect(decision.state.turnActive).toBe(true);
+			expect(decision.state.visible).toBe(true);
 		});
 
-		it("does not re-show typing while a tool is in flight, whatever generates", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const toolStarted = decideTyping(started, { type: "tool_start" }).state;
-			const hidden = afterHideTimerFires(toolStarted);
-
-			// Subagent output and completion notices arrive as tool activity/updates
-			expect(decideTyping(hidden, { type: "tool_activity" }).action).toBe("keep");
-			// Even a stray generation event must not turn the indicator back on
-			expect(decideTyping(hidden, { type: "generating" }).action).toBe("keep");
-			expect(decideTyping(hidden, { type: "generating" }).state.visible).toBe(false);
+		it("does not resurrect the indicator after the turn ended", () => {
+			const ended = run([{ type: "turn_start" }, { type: "tool_start" }, { type: "turn_end" }]).state;
+			const lateUpdate = decideTyping(ended, { type: "tool_activity" });
+			expect(lateUpdate.action).toBe("keep");
+			expect(lateUpdate.state.visible).toBe(false);
+			expect(decideTyping(ended, { type: "tool_end" }).action).toBe("hide");
 		});
 
-		it("shows the indicator again when a long tool finishes and the turn continues", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const toolStarted = decideTyping(started, { type: "tool_start" }).state;
-			const hidden = afterHideTimerFires(toolStarted);
+		it("still shows after one of two parallel tools ends", () => {
+			const { state } = run([
+				{ type: "turn_start" },
+				{ type: "tool_start" },
+				{ type: "tool_start" },
+			]);
+			expect(state.toolsInFlight).toBe(2);
 
-			const decision = decideTyping(hidden, { type: "tool_end" });
+			const firstEnded = decideTyping(state, { type: "tool_end" });
+			expect(firstEnded.action).toBe("show");
+			expect(firstEnded.state.visible).toBe(true);
+			expect(firstEnded.state.toolsInFlight).toBe(1);
+		});
+
+		it("shows when a long tool finishes and the turn continues", () => {
+			const toolStarted = run([{ type: "turn_start" }, { type: "tool_start" }]).state;
+			const decision = decideTyping(toolStarted, { type: "tool_end" });
 			expect(decision.action).toBe("show");
 			expect(decision.state.visible).toBe(true);
 			expect(decision.state.toolsInFlight).toBe(0);
-		});
-
-		it("does not hide at all when the tool finishes inside the grace window", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const toolStarted = decideTyping(started, { type: "tool_start" }).state;
-
-			const decision = decideTyping(toolStarted, { type: "tool_end" });
-			expect(decision.action).toBe("keep");
-			expect(decision.state.hidePending).toBe(false);
-			expect(decision.state.visible).toBe(true);
-		});
-
-		it("keeps the hide pending while a parallel tool is still running", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const oneTool = decideTyping(started, { type: "tool_start" }).state;
-			const twoTools = decideTyping(oneTool, { type: "tool_start" });
-			// Second tool must not restart the anti-flicker window
-			expect(twoTools.hideAfterMs).toBeUndefined();
-			expect(twoTools.state.toolsInFlight).toBe(2);
-
-			const hidden = afterHideTimerFires(twoTools.state);
-			const firstEnded = decideTyping(hidden, { type: "tool_end" });
-			expect(firstEnded.action).toBe("keep");
-			expect(firstEnded.state.visible).toBe(false);
-		});
-
-		it("hides instead of showing when a tool ends after the turn is over", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const ended = decideTyping(started, { type: "turn_end" }).state;
-			const toolEnded = decideTyping({ ...ended, toolsInFlight: 1 }, { type: "tool_end" });
-			expect(toolEnded.action).toBe("hide");
-			expect(toolEnded.state.visible).toBe(false);
 		});
 	});
 
@@ -156,11 +120,22 @@ describe("typing policy", () => {
 		});
 
 		it("hides on abort or recovery even with a tool still counted", () => {
-			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
-			const busy = decideTyping(started, { type: "tool_start" }).state;
+			const busy = run([{ type: "turn_start" }, { type: "tool_start" }]).state;
 			const decision = decideTyping(busy, { type: "turn_end" });
 			expect(decision.action).toBe("hide");
 			expect(decision.state).toEqual(createTypingState());
+		});
+
+		it("is the only event that hides", () => {
+			const events: TypingEvent[] = [
+				{ type: "turn_start" },
+				{ type: "generating" },
+				{ type: "tool_start" },
+				{ type: "tool_activity" },
+				{ type: "tool_end" },
+			];
+			const { actions } = run(events);
+			expect(actions).not.toContain("hide");
 		});
 	});
 });
