@@ -307,3 +307,62 @@ export function areOnSameBranch(
 
 	return false;
 }
+
+/** True when `descendantId` is `ancestorId` or one of its descendants. */
+export function isAncestorEntry(
+	ancestorId: string | null | undefined,
+	descendantId: string | null | undefined,
+	sessionManager: Pick<SessionManager, "getEntry">
+): boolean {
+	if (!ancestorId || !descendantId) return false;
+	let current: string | null | undefined = descendantId;
+	while (current) {
+		if (current === ancestorId) return true;
+		const entry: SessionEntry | undefined = sessionManager.getEntry(current);
+		current = entry?.parentId;
+	}
+	return false;
+}
+
+export interface RecordDeliveredMessageInput {
+	sessionDir: string;
+	channelId: string;
+	sessionManager: Pick<SessionManager, "getEntry" | "getLeafId">;
+	/** Leaf captured immediately before the send; unchanged means nothing was appended. */
+	leafBefore: string | null;
+	/** Omit for internal prompts (scheduled, queued, orphan wake) with no Discord id. */
+	discordMessageId?: string;
+	/** Reply branches must never become the main tip. */
+	isReply: boolean;
+}
+
+/**
+ * The single place that records a delivered prompt in branch metadata.
+ *
+ * Called after the SDK accepted and appended a message, never before. The tip
+ * only advances when the new leaf is reachable from the persisted main tip (or
+ * that tip is gone and the caller deliberately continued from the latest leaf):
+ * that rules out stale writes from queued follow-ups and reply branches.
+ */
+export function recordDeliveredMessage(input: RecordDeliveredMessageInput): boolean {
+	const { sessionDir, channelId, sessionManager, leafBefore, discordMessageId, isReply } = input;
+	const leafAfter = sessionManager.getLeafId();
+	if (!leafAfter || leafAfter === leafBefore) return false;
+
+	const leafEntry = sessionManager.getEntry(leafAfter);
+	const userEntryId = leafEntry?.parentId ?? leafAfter;
+	const metadata = loadBranchMetadata(sessionDir, channelId);
+	if (discordMessageId) {
+		metadata.discordMsgToPiEntryId.set(discordMessageId, userEntryId);
+	}
+	const persistedTip = metadata.mainBranchTip;
+	const tipEntryGone = !!persistedTip && !sessionManager.getEntry(persistedTip);
+	if (
+		!isReply &&
+		(!persistedTip || tipEntryGone || isAncestorEntry(persistedTip, leafAfter, sessionManager))
+	) {
+		metadata.mainBranchTip = leafAfter;
+	}
+	saveBranchMetadata(sessionDir, channelId, metadata);
+	return true;
+}

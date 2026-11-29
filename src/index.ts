@@ -47,7 +47,6 @@ import { STALE_ASYNC_WORK_TIMEOUT_MS } from "./subagent-gate.ts";
 import { createPendingMessageStore, PENDING_MESSAGES_FILE } from "./pending-messages.ts";
 import {
 	evaluateIdleQueueRecovery,
-	parkedDeliveryDecision,
 	partitionClearedMessages,
 	STALE_QUEUE_REASON,
 	type IdleQueueRefusal,
@@ -62,7 +61,9 @@ import {
 import { saveChannelThinkingMode, setThinkingModeEnabled, isThinkingModeEnabled, loadChannelThinkingMode, DEFAULT_THINKING_MODE } from "./thinking-mode.ts";
 import { TypingManager, type TypingChannel } from "./typing-manager.ts";
 import { ChannelSendQueue, withTimeout } from "./send-queue.ts";
-import { createTypingState, decideTyping, type TypingEvent, type TypingState } from "./typing-policy.ts";
+import { createTypingState, decideTyping, isDelegationTool, type TypingEvent, type TypingState } from "./typing-policy.ts";
+import { createChannelDeliveryGate } from "./delivery-gate.ts";
+import { createDelegationFreshnessTracker } from "./subagent-freshness.ts";
 import { generateTokenStatsMessage } from "./token-stats.ts";
 import type { AgentSession, AgentSessionEvent, SessionMessageEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { generateSummary, prepareBranchEntries } from "@earendil-works/pi-coding-agent";
@@ -82,6 +83,7 @@ import {
 	findCommonAncestor,
 	getMessagesBetween,
 	formatMergedMessages,
+	recordDeliveredMessage,
 } from "./branch-manager.ts";
 
 // ============================================================================
@@ -508,6 +510,15 @@ const queuedPromptSettleRechecks = new SettleRecheckTracker();
 // them; entries are removed once the message shows up in the session.
 const pendingMessages = createPendingMessageStore(join(sessionDir, PENDING_MESSAGES_FILE));
 
+// One delivery at a time per channel: branching the pi session tree is a
+// mutation of shared state, so an arriving message must not branch while the
+// previous turn is still appending to that tree. See src/delivery-gate.ts.
+const channelDeliveryGate = createChannelDeliveryGate();
+
+// Detached subagents survive an interrupt; a result that lands after a newer
+// user message is stale and needs parent reconciliation before being presented.
+const delegationFreshness = createDelegationFreshnessTracker();
+
 //
 // Background completions already announced by the orphan watchdog. Persisted so a
 // restart cannot wake the same completion twice and post its report again.
@@ -916,9 +927,19 @@ function startSessionKeeper(deps: {
 				).catch(() => {});
 			}
 
-			// Inject the prompt into the session; the cron subscription forwards
-			// the agent's response to Discord.
-			discordSession.session.sendUserMessage([{ type: "text", text: job.prompt }]).catch((err) => {
+			// Inject the prompt through the same per-channel slot as user messages;
+			// the cron subscription forwards the agent's response to Discord.
+			channelDeliveryGate.run(chId, async () => {
+				const leafBefore = discordSession.session.sessionManager.getLeafId();
+				await discordSession.session.sendUserMessage([{ type: "text", text: job.prompt }]);
+				recordDeliveredMessage({
+					sessionDir,
+					channelId: chId,
+					sessionManager: discordSession.session.sessionManager,
+					leafBefore,
+					isReply: false,
+				});
+			}).catch((err) => {
 				console.error(`[discord] Failed to deliver scheduled prompt ${job.id}:`, err);
 				// Delivery failed — roll lastRun back so the next tick retries.
 				updateScheduledJob(job.id, { lastStatus: "error", lastRun: job.lastRun, nextRun: job.nextRun });
@@ -1056,10 +1077,6 @@ function updateScheduledJob(jobId: string, partial: Record<string, unknown>): bo
 		return false;
 	}
 }
-
-// Track pending Discord message IDs being processed (for branch metadata)
-// Map structure: channelId -> discordMessageId
-const pendingDiscordMessages = new Map<string, string>();
 
 /**
  * After deleting a message at index, decrement all tracked indices higher than it.
@@ -1408,7 +1425,17 @@ async function dispatchNextQueuedPrompt(
 			`📤 **Executing queued prompt:**\n${nextPrompt.length > 200 ? nextPrompt.slice(0, 200) + "..." : nextPrompt}`,
 			{ trackInSession: false }
 		);
-		await session.sendUserMessage(nextPrompt);
+		await channelDeliveryGate.run(channelId, async () => {
+			const leafBefore = session.sessionManager.getLeafId();
+			await session.sendUserMessage(nextPrompt);
+			recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: session.sessionManager,
+				leafBefore,
+				isReply: false,
+			});
+		});
 	} catch (e) {
 		log(`[${channelId}] Error processing queue: ${e}`);
 	} finally {
@@ -1534,6 +1561,7 @@ function subscribeToSession(
 
 			case "message_start":
 				if (event.message.role === "user") {
+					delegationFreshness.noteUserMessage(channelId);
 					// Capture pending discord info - entry id captured on message_end when appended
 					lastDiscordMessageId = pendingDiscordMsgId;
 					lastMessageIsReply = pendingIsReply;
@@ -1621,6 +1649,9 @@ function subscribeToSession(
 
 			case "tool_execution_start": {
 				log(`[${channelId}] Tool started: ${event.toolName}`);
+				if (isDelegationTool(event.toolName)) {
+					delegationFreshness.noteDelegationStart(channelId, event.toolCallId);
+				}
 				// Counted for the stale-run watchdog: a tool emits nothing until it
 				// ends, so a long build must not read as a wedged run.
 				inFlightToolCounts.set(channelId, (inFlightToolCounts.get(channelId) ?? 0) + 1);
@@ -1632,9 +1663,12 @@ function subscribeToSession(
 					sessionMessageIndex.set(channelId, currentIdx);
 					sendToDiscord(channel, `🔧 Running \`${event.toolName}\`\n\`\`\`json\n${args}\n\`\`\``, { trackInSession: true, type: "tool" }).catch(() => {});
 				}
-				// The main agent is now blocked on this tool (including a subagent call):
-				// hide the indicator, after the anti-flicker grace for fast tools.
-				applyTypingEvent(channelId, { type: "tool_start" });
+				// Ordinary tools hide the indicator after the anti-flicker grace.
+				// Delegation keeps it visible: the bot is still working, and minutes
+				// of silence invite interrupts that abort the parent turn.
+				applyTypingEvent(channelId, {
+					type: isDelegationTool(event.toolName) ? "delegation_start" : "tool_start",
+				});
 				break;
 			}
 
@@ -1645,9 +1679,17 @@ function subscribeToSession(
 
 			case "tool_execution_end":
 				log(`[${channelId}] Tool ended: ${event.toolName} (error: ${event.isError})`);
+				if (isDelegationTool(event.toolName) && delegationFreshness.isStaleResult(channelId, event.toolCallId)) {
+					log(
+						`[${channelId}] Delegation ${event.toolCallId} finished after newer user messages - ` +
+							`its result is stale and needs parent reconciliation before use`
+					);
+				}
 				inFlightToolCounts.set(channelId, Math.max(0, (inFlightToolCounts.get(channelId) ?? 0) - 1));
-				// Turn continues after the tool (more LLM calls may follow)
-				applyTypingEvent(channelId, { type: "tool_end" });
+				// Turn continues after the tool (more LLM calls may follow).
+				applyTypingEvent(channelId, {
+					type: isDelegationTool(event.toolName) ? "delegation_end" : "tool_end",
+				});
 				const outputSettings = getOutputSettings(channelId);
 				if (event.isError) {
 					if (!outputSettings.hideTools) {
@@ -2723,7 +2765,19 @@ async function main() {
 			notifyContent: tail.lastNotifyContent,
 		});
 
-		const sendOutcome = discordSession.session.sendUserMessage(prompt).then(
+		// An orphan wake is an internal prompt, but it still appends to the same
+		// tree, so it uses the same slot and metadata helper as user messages.
+		const sendOutcome = channelDeliveryGate.run(channelId, async () => {
+			const leafBefore = discordSession.session.sessionManager.getLeafId();
+			await discordSession.session.sendUserMessage(prompt);
+			recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: discordSession.session.sessionManager,
+				leafBefore,
+				isReply: false,
+			});
+		}).then(
 			() => ({ kind: "settled" as const }),
 			(error: unknown) => ({ kind: "rejected" as const, error })
 		);
@@ -2985,29 +3039,55 @@ async function main() {
 					break;
 				}
 				log(`[${channelId}] Replaying queued message ${entry.discordMessageId}: ${entry.content.slice(0, 50)}`);
-				// Delivery, not turn completion, decides whether the entry is done. The SDK's
-				// sendUserMessage() resolves only when the whole run settles
-				// (sendUserMessage -> prompt -> the run's finally), and a run can wedge
-				// AFTER its final assistant message - the exact failure this replay exists
-				// for. Awaiting it left an already-delivered message parked forever: seen
-				// live as "Replaying queued message <id>" with no matching
-				// "[pending-messages] Delivered queued message <id>", still on disk, and
-				// replayed a second time after the next restart.
-				const subscription = sessionSubscriptions.get(channelId);
-				subscription?.setPendingDiscordMessageId(entry.discordMessageId, false);
-				const sendOutcome = discordSession.session.sendUserMessage(entry.content).then(
-					() => ({ kind: "settled" as const }),
-					(error: unknown) => ({ kind: "rejected" as const, error })
+				// Replay uses the same delivery slot as normal prompts: a parked message
+				// must not branch the tree while another message is mid-send.
+				const gateOutcome = await channelDeliveryGate.tryRun(
+					channelId,
+					REPLAY_DELIVERY_TIMEOUT_MS,
+					async () => {
+						if (discordSession.isModelActive()) return { kind: "active" as const };
+						const subscription = sessionSubscriptions.get(channelId);
+						subscription?.setPendingDiscordMessageId(entry.discordMessageId, false);
+						const leafBefore = discordSession.session.sessionManager.getLeafId();
+						// Delivery, not turn completion, decides whether the entry is done. The SDK's
+						// sendUserMessage() resolves only when the whole run settles, and a run can
+						// wedge AFTER its final assistant message - the exact failure this replay
+						// exists for. Record branch metadata when the run settles, not on the
+						// early delivery event (the leaf may still be the bare user entry).
+						const sendOutcome = discordSession.session.sendUserMessage(entry.content).then(
+							() => {
+								recordDeliveredMessage({
+									sessionDir,
+									channelId,
+									sessionManager: discordSession.session.sessionManager,
+									leafBefore,
+									discordMessageId: entry.discordMessageId,
+									isReply: false,
+								});
+								return { kind: "settled" as const };
+							},
+							(error: unknown) => ({ kind: "rejected" as const, error })
+						);
+						const delivered = subscription?.waitForUserMessageDelivered(
+							entry.discordMessageId,
+							REPLAY_DELIVERY_TIMEOUT_MS
+						);
+						return await Promise.race([
+							sendOutcome,
+							...(delivered ? [delivered.then((ok) => ({ kind: "delivered" as const, ok }))] : []),
+						]);
+					}
 				);
-				const delivered = subscription?.waitForUserMessageDelivered(
-					entry.discordMessageId,
-					REPLAY_DELIVERY_TIMEOUT_MS
-				);
-				const outcome = await Promise.race([
-					sendOutcome,
-					...(delivered ? [delivered.then((ok) => ({ kind: "delivered" as const, ok }))] : []),
-				]);
+				if (!gateOutcome.acquired) {
+					log(`[${channelId}] Replay: delivery slot busy, leaving ${parked.length - replayed} message(s) parked`);
+					break;
+				}
+				const outcome = gateOutcome.value;
 
+				if (outcome.kind === "active") {
+					log(`[${channelId}] Replay: session active again, leaving ${parked.length - replayed} message(s) parked`);
+					break;
+				}
 				if (outcome.kind === "rejected") {
 					// Nothing was queued: leave it parked and stop this sweep so a failing
 					// session is not hammered with the rest of the backlog.
@@ -3468,10 +3548,6 @@ async function main() {
 		// the disposed object would silently swallow the prompt.
 		let session = discordSession.session;
 
-		// Store Discord message ID for tracking in session
-		// We'll track it when the message_start event fires
-		const currentDiscordMsgId = message.id;
-
 		// Track user message for deletion handling (old approach for assistant/tool messages)
 		// User messages are at index = session.messages.length before we add them
 		const userMessageIndex = session.messages.length;
@@ -3563,11 +3639,6 @@ async function main() {
 				await abortModelActivitiesBounded(discordSession, channelId);
 				// dont hide typing manager, fall through to sending the interrupted message to the agent
 			}
-		}
-
-		// Store the Discord message ID so it can be tracked when the user message is processed
-		if (currentDiscordMsgId) {
-			pendingDiscordMessages.set(channelId, currentDiscordMsgId);
 		}
 
 		// Subscribe to session events once
@@ -4444,177 +4515,154 @@ async function main() {
 			return;
 		}
 		
-		// Helper: branch the session tree and sync agent's in-memory messages
+		// Branching mutates the shared session tree, so it happens only once this
+		// channel's delivery slot is held and the message is actually being sent.
 		const branchAndSync = (entryId: string) => {
-				try {
-					session.sessionManager.branch(entryId);
-					const ctx = session.sessionManager.buildSessionContext();
-					session.agent.state.messages = ctx.messages
-					return true;
-				} catch {
-					return false;
-				}
+			try {
+				session.sessionManager.branch(entryId);
+				const ctx = session.sessionManager.buildSessionContext();
+				session.agent.state.messages = ctx.messages;
+				return true;
+			} catch {
+				return false;
+			}
 		};
 
-		if (message.reference) {
-			// This is a reply - find the parent entry and branch there
-			const parentMsgId = message.reference.messageId;
-			const parentPiEntryId = metadata.discordMsgToPiEntryId.get(parentMsgId);
-			
-			if (parentPiEntryId && branchAndSync(parentPiEntryId)) {
-				log(`[${channelId}] Branched to parent entry ${parentPiEntryId}`);
-			} else {
-				// Parent not found - warn but continue
-				log(`[${channelId}] Warning: Parent message ${parentMsgId} not tracked in session`);
-				await sendToDiscord(channel as DMChannel | TextChannel | NewsChannel, 
-					`⚠️ Parent message not found in session history, continuing in main branch`);
-			}
+		const finalContent: any[] = [];
+		if (agentContent.length > 0) {
+			finalContent.push(...agentContent);
+		} else if (message.content) {
+			finalContent.push({ type: "text", text: message.content });
 		} else {
-			// Non-reply: branch to persisted main branch tip (survives restarts)
-			const mainTip = metadata.mainBranchTip;
-			if (mainTip && branchAndSync(mainTip)) {
-				log(`[${channelId}] Branched to main branch tip ${mainTip}`);
-			} else if (mainTip) {
-				// mainBranchTip exists but entry is missing (crash/restart) — try latest leaf
-				const leafId = session.sessionManager.getLeafId();
-				if (leafId && branchAndSync(leafId)) {
-					log(`[${channelId}] mainBranchTip stale, branched to latest leaf ${leafId}`);
+			finalContent.push({ type: "text", text: " " });
+		}
+
+		log(`[${channelId}] Sending content to agent. Type: array (length ${finalContent.length})`);
+		finalContent.forEach((part, i) => {
+			if (part.type === "image") {
+				log(`[${channelId}] Part ${i} (image) data snippet: ${part.data?.slice(0, 50)}...`);
+			}
+		});
+
+		const parkForReplay = (reason: string): boolean => {
+			const parkedText = message.content ?? "";
+			if (!parkedText.trim()) {
+				log(`[${channelId}] Message ${message.id} has no text (attachments only) and cannot be parked for replay`);
+				return false;
+			}
+			pendingMessages.add({
+				channelId,
+				discordMessageId: message.id,
+				authorId: message.author?.id,
+				authorName: message.author?.username,
+				content: parkedText,
+				queuedAt: Date.now(),
+				reason,
+			});
+			return true;
+		};
+
+		const deliver = async (): Promise<void> => {
+			// The watchdog may have rebuilt the session while this channel waited
+			// for its slot; prompting the disposed object would silently vanish.
+			const storedSession = sessionStore.get(channelId);
+			if (storedSession) {
+				discordSession = storedSession;
+				session = storedSession.session;
+			}
+
+			// Admission first: a message that will be parked must not branch the
+			// tree at all. That stale branch is what made later prompts lose the
+			// messages sent while an old turn was still draining.
+			if (discordSession.isModelActive()) {
+				parkForReplay("run-still-active");
+				log(`[${channelId}] Message ${message.id} parked for replay - not queued in the session`);
+				applyTypingEvent(channelId, { type: "turn_end" });
+				return;
+			}
+
+			const activeMetadata = loadBranchMetadata(sessionDir, channelId);
+			if (message.reference) {
+				const parentMsgId = message.reference.messageId;
+				const parentPiEntryId = activeMetadata.discordMsgToPiEntryId.get(parentMsgId);
+				if (parentPiEntryId && branchAndSync(parentPiEntryId)) {
+					log(`[${channelId}] Branched to parent entry ${parentPiEntryId}`);
+				} else {
+					log(`[${channelId}] Warning: Parent message ${parentMsgId} not tracked in session`);
+					await sendToDiscord(channel as DMChannel | TextChannel | NewsChannel,
+						`⚠️ Parent message not found in session history, continuing in main branch`);
+				}
+			} else {
+				const mainTip = activeMetadata.mainBranchTip;
+				if (mainTip && branchAndSync(mainTip)) {
+					log(`[${channelId}] Branched to main branch tip ${mainTip}`);
+				} else if (mainTip) {
+					const leafId = session.sessionManager.getLeafId();
+					if (leafId && branchAndSync(leafId)) {
+						log(`[${channelId}] mainBranchTip stale, branched to latest leaf ${leafId}`);
+					} else {
+						log(`[${channelId}] Tree is empty, creating new root`);
+					}
 				} else {
 					log(`[${channelId}] Tree is empty, creating new root`);
 				}
-			} else {
-				// mainBranchTip is null (e.g. after /clear) — start fresh
-				log(`[${channelId}] Tree is empty, creating new root`);
-			}
-		}
-
-		// Tell the subscription about this Discord message before sending
-		sessionSubscriptions.get(channelId)?.setPendingDiscordMessageId(message.id, !!message.reference);
-
-		// Send user message to pi agent
-		// Set once the SDK accepted the message: a failure afterwards (branch metadata,
-		// Discord bookkeeping) must not park an already-delivered message.
-		let delivered = false;
-		try {
-			const finalContent: any[] = [];
-			
-			if (agentContent.length > 0) {
-				finalContent.push(...agentContent);
-			} else if (message.content) {
-				finalContent.push({ type: "text", text: message.content });
-			} else {
-				finalContent.push({ type: "text", text: " " });
 			}
 
-			log(`[${channelId}] Sending content to agent. Type: array (length ${finalContent.length})`);
-			if (finalContent.length > 0) {
-				finalContent.forEach((part, i) => {
-					if (part.type === 'image') {
-						log(`[${channelId}] Part ${i} (image) data snippet: ${part.data?.slice(0, 50)}...`);
-					}
-				});
-			}
-			// Ensure typing reflects an active turn (covers slash commands that fell
-			// through to the agent, e.g. unknown or spaced-out commands).
+			// Attribution is per Discord message id, set only for the message whose
+			// slot is active. Replay sets its own id before its send.
+			sessionSubscriptions.get(channelId)?.setPendingDiscordMessageId(message.id, !!message.reference);
 			applyTypingEvent(channelId, { type: "turn_start" });
-			// Park a durable copy before handing the message to the SDK whenever the
-			// session still reports activity after the bounded abort wait (a wedged
-			// agent_end drain, or a tool that ignores its abort signal). A followUp
-			// only materialises when the current run settles; if that run never
-			// settles the message would be lost. See src/pending-messages.ts.
-			const sessionStillActive = discordSession.isModelActive();
-			let parked = false;
-			if (sessionStillActive) {
-				const parkedText = message.content ?? "";
-				if (parkedText.trim()) {
+
+			const leafBefore = session.sessionManager.getLeafId();
+			let delivered = false;
+			try {
+				await session.sendUserMessage(finalContent);
+				delivered = true;
+				recordDeliveredMessage({
+					sessionDir,
+					channelId,
+					sessionManager: session.sessionManager,
+					leafBefore,
+					discordMessageId: message.id,
+					isReply: !!message.reference,
+				});
+			} catch (error) {
+				console.error(`[${channelId}] Error sending message:`, error);
+				applyTypingEvent(channelId, { type: "turn_end" });
+				const undeliveredText = (message.content ?? "").trim();
+				if (!delivered && undeliveredText) {
 					pendingMessages.add({
 						channelId,
 						discordMessageId: message.id,
 						authorId: message.author?.id,
 						authorName: message.author?.username,
-						content: parkedText,
+						content: message.content ?? "",
 						queuedAt: Date.now(),
-						reason: "run-still-active",
+						reason: "send-failed",
 					});
-					parked = true;
-				} else {
-					log(
-						`[${channelId}] Message ${message.id} has no text (attachments only) and cannot be parked for replay`
+				}
+				try {
+					await (channel as DMChannel | TextChannel | NewsChannel).send(
+						!delivered && undeliveredText
+							? "⏳ The previous turn is still winding down, so I queued your message — it will be delivered automatically."
+							: "❌ Sorry, I encountered an error processing your message."
 					);
+				} catch {
+					// Channel might be unavailable
 				}
 			}
-			// Invariant (src/idle-queue-recovery.ts): a message with a durable parked
-			// copy is never also queued in the SDK. Replay owns delivery of the parked
-			// copy, and a followUp copy outlives the run that queued it: on 2026-11-16 two
-			// of them sat in an idle session's queue and made the replay guard refuse the
-			// parked originals forever. `deliverAs: "followUp"` stays for the messages we
-			// could not park (attachments only), which have no durable copy to fall back on.
-			const delivery = parkedDeliveryDecision({ sessionStillActive, parked });
-			if (delivery.skipSend) {
-				log(`[${channelId}] Message ${message.id} parked for replay - not queued in the session`);
-				applyTypingEvent(channelId, { type: "turn_end" });
-				return;
-			}
-			await session.sendUserMessage(
-				finalContent,
-				delivery.deliverAs ? { deliverAs: delivery.deliverAs } : undefined
-			);
-			delivered = true;
+		};
 
-			// Track user Discord message → user Pi entry
-			// getLeafId() is the assistant entry; its parent is the user entry.
-			// Omitted when the message was only queued behind a run that is still
-			// settling: no entries were appended yet, so the leaf still points at the
-			// previous turn and the mapping would record a wrong entry. Leaving it
-			// unset makes later reply-branching to that message fall back to the main
-			// branch instead of forking from the wrong place.
-			const assistantLeafId = sessionStillActive && session.isStreaming
-				? undefined
-				: session.sessionManager.getLeafId();
-			if (assistantLeafId) {
-				const assistantEntry = session.sessionManager.getEntry(assistantLeafId);
-				const userEntryId = assistantEntry?.parentId ?? assistantLeafId;
-				const metadata = loadBranchMetadata(sessionDir, channelId);
-				metadata.discordMsgToPiEntryId.set(message.id, userEntryId);
-				saveBranchMetadata(sessionDir, channelId, metadata);
-				log(`[${channelId}] Tracked Discord message ${message.id} → Pi entry ${userEntryId}`);
-				// Update persisted main branch tip for non-reply messages
-				if (!message.reference) {
-					const updatedMeta = loadBranchMetadata(sessionDir, channelId);
-					updatedMeta.mainBranchTip = assistantLeafId;
-					saveBranchMetadata(sessionDir, channelId, updatedMeta);
-					log(`[${channelId}] Updated main branch tip to ${assistantLeafId}`);
-				}
-			}
-		} catch (error) {
-			console.error(`[${channelId}] Error sending message:`, error);
-			// The turn died without agent_end — stop typing so the user knows
-			// nothing is running anymore.
+		// Bound the wait: a wedged run must not block this prompt forever. When
+		// the slot cannot be acquired in time the durable store owns delivery.
+		const outcome = await channelDeliveryGate.tryRun(channelId, abortWaitTimeoutMs, deliver);
+		if (!outcome.acquired) {
+			const parked = parkForReplay("delivery-gate-busy");
+			log(`[${channelId}] Delivery slot busy; message ${message.id} ${parked ? "parked for replay" : "could not be parked"}`);
 			applyTypingEvent(channelId, { type: "turn_end" });
-			// The usual cause is a run that never settled: the SDK rejects a new
-			// prompt with "Agent is already processing" while the old run is still
-			// streaming. Park the text so replayPendingMessages() and the 60s sweep
-			// can deliver it later instead of dropping it on the floor.
-			const undeliveredText = (message.content ?? "").trim();
-			if (!delivered && undeliveredText) {
-				pendingMessages.add({
-					channelId,
-					discordMessageId: message.id,
-					authorId: message.author?.id,
-					authorName: message.author?.username,
-					content: message.content ?? "",
-					queuedAt: Date.now(),
-					reason: "send-failed",
-				});
-			}
-			try {
-				await (channel as DMChannel | TextChannel | NewsChannel).send(
-					!delivered && undeliveredText
-						? "⏳ The previous turn is still winding down, so I queued your message — it will be delivered automatically."
-						: "❌ Sorry, I encountered an error processing your message."
-				);
-			} catch {
-				// Channel might be unavailable
+			if (!parked) {
+				await sendToDiscord(channel as DMChannel | TextChannel | NewsChannel,
+					"⏳ The previous turn is still winding down — please resend your message.").catch(() => {});
 			}
 		}
 	}

@@ -10,6 +10,8 @@ import {
 	areOnSameBranch,
 	loadBranchMetadata,
 	saveBranchMetadata,
+	isAncestorEntry,
+	recordDeliveredMessage,
 } from "../src/branch-manager.ts";
 import { mkdtempSync } from "fs";
 import { join } from "path";
@@ -24,9 +26,15 @@ import type { SessionManager, SessionEntry, SessionMessageEntry } from "@earendi
 // inheriting its private members. The mock is cast at the assignment site below.
 class MockSessionManager {
 	private entries = new Map<string, SessionEntry>();
+	currentLeafId: string | null = null;
 
 	addEntry(entry: SessionEntry) {
 		this.entries.set(entry.id, entry);
+		this.currentLeafId = entry.id;
+	}
+
+	getLeafId(): string | null {
+		return this.currentLeafId;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
@@ -290,6 +298,97 @@ describe("Branch Manager Unit Tests", () => {
 			expect(loaded.discordMsgToPiEntryId).toBeInstanceOf(Map);
 			expect(loaded.labelCounter).toBe(0);
 			expect(loaded.mainBranchTip).toBeNull();
+		});
+	});
+
+	describe("recording a delivered message", () => {
+		let sessionDir: string;
+		const channelId = "delivery-channel";
+
+		beforeEach(() => {
+			sessionDir = mkdtempSync(join(tmpdir(), "pi-delivery-meta-test-"));
+		});
+
+		it("maps the Discord message and advances the main tip from the leaf before the send", () => {
+			sm.addEntry(createMsg("root", null, "user", "first"));
+			sm.currentLeafId = "root";
+			const userEntry = createMsg("user-2", "root", "user", "second");
+			sm.addEntry(userEntry);
+			sm.addEntry(createMsg("assistant-2", "user-2", "assistant", "reply"));
+
+			expect(recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: sm,
+				leafBefore: "root",
+				discordMessageId: "msg-2",
+				isReply: false,
+			})).toBe(true);
+
+			const meta = loadBranchMetadata(sessionDir, channelId);
+			expect(meta.discordMsgToPiEntryId.get("msg-2")).toBe("user-2");
+			expect(meta.mainBranchTip).toBe("assistant-2");
+		});
+
+		it("does not advance the tip when the new leaf is on a stale branch", () => {
+			sm.addEntry(createMsg("root", null, "user", "first"));
+			sm.addEntry(createMsg("main", "root", "assistant", "main reply"));
+			sm.addEntry(createMsg("old", "root", "user", "old branch"));
+			sm.currentLeafId = "old";
+			sm.addEntry(createMsg("stale-leaf", "old", "assistant", "stale reply"));
+			const persisted = loadBranchMetadata(sessionDir, channelId);
+			persisted.mainBranchTip = "main";
+			saveBranchMetadata(sessionDir, channelId, persisted);
+
+			recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: sm,
+				leafBefore: "old",
+				discordMessageId: "stale-msg",
+				isReply: false,
+			});
+
+			const meta = loadBranchMetadata(sessionDir, channelId);
+			expect(meta.mainBranchTip).toBe("main");
+			expect(meta.discordMsgToPiEntryId.get("stale-msg")).toBe("old");
+		});
+
+		it("skips metadata when no entry was appended (queued follow-up)", () => {
+			sm.addEntry(createMsg("root", null, "user", "first"));
+			sm.currentLeafId = "root";
+
+			expect(recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: sm,
+				leafBefore: "root",
+				discordMessageId: "not-appended",
+				isReply: false,
+			})).toBe(false);
+
+			const meta = loadBranchMetadata(sessionDir, channelId);
+			expect(meta.discordMsgToPiEntryId.has("not-appended")).toBe(false);
+			expect(meta.mainBranchTip).toBeNull();
+		});
+
+		it("never makes a reply branch the main tip", () => {
+			sm.addEntry(createMsg("root", null, "user", "first"));
+			sm.currentLeafId = "root";
+			sm.addEntry(createMsg("reply-user", "root", "user", "reply"));
+			sm.addEntry(createMsg("reply-assistant", "reply-user", "assistant", "reply"));
+
+			recordDeliveredMessage({
+				sessionDir,
+				channelId,
+				sessionManager: sm,
+				leafBefore: "root",
+				discordMessageId: "reply-msg",
+				isReply: true,
+			});
+
+			expect(loadBranchMetadata(sessionDir, channelId).mainBranchTip).toBeNull();
+			expect(isAncestorEntry("root", "reply-assistant", sm)).toBe(true);
 		});
 	});
 });

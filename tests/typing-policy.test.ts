@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
 	createTypingState,
 	decideTyping,
+	isDelegationTool,
 	TYPING_ANTI_FLICKER_MS,
 	type TypingEvent,
 	type TypingState,
@@ -27,6 +28,12 @@ function afterHideTimerFires(state: TypingState): TypingState {
 }
 
 describe("typing policy", () => {
+	it("recognizes delegation tools", () => {
+		expect(isDelegationTool("subagent")).toBe(true);
+		expect(isDelegationTool("schedule_prompt")).toBe(true);
+		expect(isDelegationTool("bash")).toBe(false);
+	});
+
 	describe("main agent generation", () => {
 		it("shows the indicator when a turn starts", () => {
 			const decision = decideTyping(createTypingState(), { type: "turn_start" });
@@ -50,7 +57,7 @@ describe("typing policy", () => {
 	});
 
 	describe("waiting on tools and subagents", () => {
-		it("arms the anti-flicker hide when a subagent tool starts", () => {
+		it("arms the anti-flicker hide when an ordinary tool starts", () => {
 			const { state, actions, hideAfterMs } = run([
 				{ type: "turn_start" },
 				{ type: "tool_start" },
@@ -59,6 +66,26 @@ describe("typing policy", () => {
 			expect(hideAfterMs).toBe(TYPING_ANTI_FLICKER_MS);
 			expect(state.hidePending).toBe(true);
 			expect(state.toolsInFlight).toBe(1);
+		});
+
+		it("keeps the indicator visible throughout a delegated subagent run", () => {
+			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
+			const delegated = decideTyping(started, { type: "delegation_start" });
+			expect(delegated.action).toBe("show");
+			expect(delegated.state.visible).toBe(true);
+			expect(delegated.state.hidePending).toBe(false);
+
+			const resumed = decideTyping(delegated.state, { type: "delegation_end" });
+			expect(resumed.action).toBe("show");
+			expect(resumed.state.visible).toBe(true);
+		});
+
+		it("reveals a delegated run even if an ordinary tool had hidden the indicator", () => {
+			const started = decideTyping(createTypingState(), { type: "turn_start" }).state;
+			const hidden = afterHideTimerFires(decideTyping(started, { type: "tool_start" }).state);
+			const delegated = decideTyping(hidden, { type: "delegation_start" });
+			expect(delegated.action).toBe("show");
+			expect(delegated.state.visible).toBe(true);
 		});
 
 		it("does not re-show typing while a tool is in flight, whatever generates", () => {

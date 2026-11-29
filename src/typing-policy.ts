@@ -1,22 +1,29 @@
 /**
  * Typing indicator policy.
  *
- * The indicator means "the main agent is thinking or writing". It must NOT mean
- * "a turn exists": while the main agent is blocked on a tool — and especially
- * while a subagent is doing the work — Discord should show nothing, so that a
- * silent indicator is a truthful signal that the bot is waiting on delegation.
+ * The indicator means "this turn is still doing work": thinking, writing, or
+ * waiting on delegated work. Ordinary tools still hide it after ANTI_FLICKER_MS
+ * (a fast tool cancels the hide), but delegation keeps it visible: minutes of
+ * silence while a subagent runs is what made users interrupt the parent turn
+ * and lose context.
  *
- * Hiding is delayed by ANTI_FLICKER_MS after a tool starts, and a tool that ends
- * inside that window cancels the pending hide, so a fast tool never blinks the
- * indicator off and on. The delay lives in the state machine (as a decision the
- * caller schedules), not in ad-hoc timers spread across the event handlers.
- *
- * Subagent output must not re-enable typing: tool_execution_update and subagent
- * completion events map to `tool_activity`, which never shows.
+ * Subagent output must not re-enable typing after a real hide: tool_execution_update
+ * maps to `tool_activity`, which never shows. Delegation itself uses the explicit
+ * `delegation_start` / `delegation_end` events emitted by the caller.
  */
 
 /** A tool that finishes inside this window does not hide the indicator at all. */
 export const TYPING_ANTI_FLICKER_MS = 1_500;
+
+/**
+ * Delegation is still active work; the indicator stays visible so a multi-minute
+ * subagent run does not look like a dead bot and invite repeated interrupts.
+ */
+export const DELEGATION_TOOLS = new Set(["subagent", "schedule_prompt"]);
+
+export function isDelegationTool(toolName: string): boolean {
+	return DELEGATION_TOOLS.has(toolName);
+}
 
 export interface TypingState {
 	/** A turn is in progress: agent_start seen, agent_end not yet. */
@@ -44,6 +51,10 @@ export type TypingEvent =
 	| { type: "tool_activity" }
 	/** A tool finished; the main agent may resume writing. */
 	| { type: "tool_end" }
+	/** A subagent took over the turn: stay visibly busy until it reports back. */
+	| { type: "delegation_start" }
+	/** A subagent reported back; the main agent may resume writing. */
+	| { type: "delegation_end" }
 	/** The turn is over (agent_end, abort, error, recovery, /stop). */
 	| { type: "turn_end" };
 
@@ -95,6 +106,26 @@ export function decideTyping(previous: TypingState, event: TypingEvent): TypingD
 
 		case "tool_activity":
 			return { state, action: "keep" };
+
+		case "delegation_start":
+			if (!state.turnActive) {
+				return {
+					state: { turnActive: true, toolsInFlight: 0, visible: true, hidePending: false },
+					action: "show",
+				};
+			}
+			state.visible = true;
+			state.hidePending = false;
+			return { state, action: "show" };
+
+		case "delegation_end":
+			if (!state.turnActive) {
+				state.visible = false;
+				return { state, action: "hide" };
+			}
+			state.visible = true;
+			state.hidePending = false;
+			return { state, action: "show" };
 
 		case "tool_end": {
 			state.toolsInFlight = Math.max(0, state.toolsInFlight - 1);
