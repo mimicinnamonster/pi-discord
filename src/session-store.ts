@@ -53,6 +53,42 @@ export function withCurrentDate(prompt: string, now: Date = new Date()): string 
 	return `${prompt}\n\nCurrent date: ${localDate}`;
 }
 
+/**
+ * The channel-name sentence. Exported so the prompt text and any caller that
+ * needs to recognise or rebuild it share one spelling.
+ */
+export function channelNameSentence(channelName: string): string {
+	return `You are running on Discord (in a channel named "${channelName}")`;
+}
+
+/**
+ * Build the Discord-specific guidance appended to the parent's system prompt.
+ *
+ * The artifact rule exists because pi-subagents caps an inline child result at
+ * INLINE_OUTPUT_HEAD_CHARS (2000 chars) and appends `Full output: <path>`. The
+ * parent used to read that excerpt as the whole answer, call it truncated, and
+ * spawn more delegates instead of opening the artifact that holds the full
+ * text. Naming the cap and the artifact keeps one delegation sufficient.
+ */
+export function buildDiscordGuidance(channelName: string): string {
+	return `\n\n${channelNameSentence(channelName)}, use @here in your every message that talks directly to the users (do not use it when just calling tools or thinking about something). Tool and subagent results are capped at 2000 characters, and a capped result ends with a line like \`Full output: <path>\`: that file holds the complete text. Read it before drawing conclusions, before reporting a result as truncated, and before delegating again — the excerpt alone is never the whole answer.`;
+}
+
+/**
+ * Build the `appendSystemPromptOverride` seam for a channel.
+ *
+ * The Discord guidance must live here, not in `systemPromptOverride`: that
+ * callback only ever receives a discovered `SYSTEM.md` base prompt (none is
+ * installed), so anything put there never runs. The append override is the
+ * seam the SDK re-invokes on every `reload()`, which is what lets a channel
+ * rename reach the prompt. `base` carries any discovered append prompt file.
+ */
+export function buildAppendSystemPromptOverride(
+	getChannelName: () => string
+): (base: string[]) => string[] {
+	return (base) => [...base, buildDiscordGuidance(getChannelName())];
+}
+
 // ============================================================================
 // Parent Tool Allowlist
 // ============================================================================
@@ -644,20 +680,13 @@ export class SessionStore {
 				createSessionMemoryExtension(this.sessionDir, channelId),
 				createSubagentGateExtension(channelId),
 			],
-			appendSystemPrompt: [`\n\nYou are running on Discord (in a channel named "${getChannelName()}"), use @here in your every message that talks directly to the users (do not use it when just calling tools or thinking about something).`],
-			systemPromptOverride: (basePrompt) => {
-				if (!basePrompt) return basePrompt;
-				let prompt = withCurrentDate(basePrompt);
-
-				// Dynamically update channel name (handles renames)
-				const chanName = getChannelName();
-				prompt = prompt.replace(
-					/You are running on Discord \(in a channel named "[^"]*"\)/,
-					`You are running on Discord (in a channel named "${chanName}")`
-				);
-
-				return prompt;
-			}
+			appendSystemPromptOverride: buildAppendSystemPromptOverride(getChannelName),
+			// Only invoked with a discovered `SYSTEM.md` base prompt (see
+			// DefaultResourceLoader.discoverSystemPromptFile). No SYSTEM.md is
+			// installed here, so this keeps the date fresh for the case where one
+			// is added later; channel naming is handled by the append override.
+			systemPromptOverride: (basePrompt) =>
+				basePrompt ? withCurrentDate(basePrompt) : basePrompt
 		});
 		try {
 			await resourceLoader.reload();
