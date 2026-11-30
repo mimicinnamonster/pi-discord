@@ -45,7 +45,12 @@ FORCE=0
 SKIP_BUILD=0
 DRY_RUN=0
 USER_SCOPE=0
-SMOKE_TIMEOUT=60
+# How long to wait for a readiness line after the restart. Generous by
+# default: systemd reports the start before Node has finished loading the
+# dependency graph, and a memory-tight host can take well over a minute to get
+# to "Bot logged in". A shorter window false-fails a healthy deploy and rolls
+# it back. Override per host with PI_DEPLOY_SMOKE_TIMEOUT.
+SMOKE_TIMEOUT="${PI_DEPLOY_SMOKE_TIMEOUT:-180}"
 SMOKE_INTERVAL=3
 READY_PATTERN='Bot is ready|Bot logged in'
 
@@ -64,6 +69,10 @@ Options:
   --user             drive a systemd user unit (systemctl --user, no sudo)
   --dry-run          print the remote commands, change nothing
   -h, --help         show this help
+
+Environment:
+  PI_DEPLOY_SMOKE_TIMEOUT  seconds to wait for a readiness line after the
+                           restart (default: 180)
 
 The remote checkout must be clean and is never stashed or committed to; run
 git pull by hand if it is dirty. Exit codes: 0 deployed and verified, 1 deploy

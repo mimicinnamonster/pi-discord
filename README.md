@@ -260,6 +260,15 @@ host on a revision that does not boot:
 ./scripts/deploy.sh --host oracle --skip-build     # skip the tsc gate
 ```
 
+The readiness poll waits 180 s by default, because systemd reports the start
+before Node has finished loading and a memory-tight host can take over a minute
+to log in. A window that is too short false-fails a healthy deploy and rolls it
+back, so raise it for a slower host instead of re-running:
+
+```bash
+PI_DEPLOY_SMOKE_TIMEOUT=300 ./scripts/deploy.sh --host oracle
+```
+
 It goes, in order: refuse a dirty remote checkout (never stashes or commits
 there) → wait for idle → record the current HEAD as the rollback point →
 `git pull --ff-only` → `npm run build` (the `tsc` gate) → restart → poll for a
