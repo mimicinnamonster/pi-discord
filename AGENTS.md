@@ -46,6 +46,8 @@ gotchas, and the update procedure.
 | `DISCORD_BOT_TOKEN` | Yes | Discord bot token |
 | `DISCORD_DEBUG` | No | Enable debug logging (`true`) |
 | `PI_DISCORD_SESSION_DIR` | No | Custom session directory (default: `~/.pi-discord/sessions`) |
+| `PI_DISCORD_ORPHAN_WAKE_MAX_ATTEMPTS` | No | Failed orphan-wake attempts before the watchdog abandons one (default: `3`) |
+| `PI_DISCORD_ORPHAN_WAKE_BACKOFF_MS` | No | Base backoff between orphan-wake attempts (default: `30000`) |
 
 ## Architecture
 
@@ -54,6 +56,10 @@ gotchas, and the update procedure.
 - `src/drain.ts` - Deploy drain mode: `SIGUSR1` quiesces the bot (no new turns,
   jobs, replays or orphan wakes), `SIGUSR2` releases it, and the marker file it
   writes is what `scripts/deploy.sh` waits on before restarting
+- `src/orphan-wake-delivery.ts` - Orphan-completion wake delivery: a wake that
+  started a turn counts as delivered (the send settles at `agent_end`, so a
+  settle timeout is not evidence of non-delivery), plus the bounded retry budget
+  that stops a wake from being re-injected on every sweep
 - `src/branch-manager.ts` - Discord reply tree ↔ pi session tree mapping
 - `src/typing-manager.ts` - Typing indicator management
 - `src/token-stats.ts` - Token utilization statistics

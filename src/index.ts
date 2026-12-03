@@ -41,6 +41,11 @@ import {
 	type OrphanCompletionDecision,
 } from "./completion-orphans.ts";
 import { createOrphanWakeStore, ORPHAN_WAKES_FILE } from "./orphan-wake-store.ts";
+import {
+	createWakeAttemptLedger,
+	deliverWakePrompt,
+	type WakeDeliveryOutcome,
+} from "./orphan-wake-delivery.ts";
 import { isNonRetryableModelError, retryHintForModelError } from "./retry-policy.ts";
 import { splitMessagePreservingCodeBlocks, DISCORD_CHUNK_LIMIT } from "./message-chunker.ts";
 import { STALE_ASYNC_WORK_TIMEOUT_MS } from "./subagent-gate.ts";
@@ -143,9 +148,23 @@ const userTurnDeliveryTimeoutMs =
 	Number(process.env.PI_DISCORD_USER_TURN_DELIVERY_TIMEOUT_MS) || 15 * 60_000;
 
 /**
+ * How many times one orphan wake may fail before the watchdog abandons it.
+ *
+ * A wake that keeps failing is a loop, not a recovery: every retry starts a
+ * prompt in a channel nobody asked about. Three attempts matches the stall
+ * watchdog's own confirmation budget.
+ */
+const ORPHAN_WAKE_MAX_ATTEMPTS = Number(process.env.PI_DISCORD_ORPHAN_WAKE_MAX_ATTEMPTS) || 3;
+
+/** Wait between orphan wake attempts; the backoff grows linearly with the count. */
+const ORPHAN_WAKE_RETRY_BACKOFF_MS =
+	Number(process.env.PI_DISCORD_ORPHAN_WAKE_BACKOFF_MS) || 30_000;
+
+/**
  * Internal prompts (scheduled, /queue, orphan wake) must not hold a channel's
- * delivery slot forever. On timeout the underlying run is cancelled so it cannot
- * keep mutating the session tree after the slot is released.
+ * delivery slot forever. For the orphan wake this is the window in which the
+ * prompt must reach the session; once it has, the turn runs on the user-turn
+ * budget instead (see src/orphan-wake-delivery.ts).
  */
 async function boundedInternalDelivery<T>(
 	channelId: string,
@@ -709,6 +728,14 @@ const delegationFreshness = createDelegationFreshnessTracker();
 // restart cannot wake the same completion twice and post its report again.
 // See src/completion-orphans.ts.
 const orphanWakes = createOrphanWakeStore(join(sessionDir, ORPHAN_WAKES_FILE));
+
+// Failed wake attempts per key, so a wake that never reaches the session is
+// abandoned loudly instead of being re-injected on every sweep. Process-local on
+// purpose: the durable `orphanWakes` store records delivery, not failures.
+const orphanWakeAttempts = createWakeAttemptLedger({
+	maxAttempts: ORPHAN_WAKE_MAX_ATTEMPTS,
+	backoffMs: ORPHAN_WAKE_RETRY_BACKOFF_MS,
+});
 
 // Track active session labels per channel (set via /label or /session [label])
 const sessionLabels = new Map<string, string>();
@@ -1730,6 +1757,10 @@ async function finishChannelTurn(
  * `onUserMessageDelivered` is the same observation one event later, carrying the
  * pi entry id the user message was appended as: the message handler needs it to
  * advance the branch tip for a turn that never reaches its settle path.
+ *
+ * `observeNextUserMessageStarted` is that first signal without a Discord message
+ * id attached, for prompts the bot sends itself (an orphan wake has no Discord
+ * message behind it, so neither of the id-keyed observations can fire).
  */
 interface SessionSubscription {
 	setPendingDiscordMessageId: (id: string, isReply: boolean) => void;
@@ -1737,6 +1768,12 @@ interface SessionSubscription {
 	waitForUserMessageDelivered: (discordMessageId: string, timeoutMs: number) => Promise<boolean>;
 	/** Calls `observer` once with the pi entry id that Discord message was appended as. */
 	onUserMessageDelivered: (discordMessageId: string, observer: (userEntryId: string) => void) => void;
+	/**
+	 * Calls `observer` when the next user message reaches the session, whichever
+	 * path sent it. Returns a function that stops watching. One-shot: a second
+	 * user message does not fire it again.
+	 */
+	observeNextUserMessageStarted: (observer: () => void) => () => void;
 }
 
 function subscribeToSession(
@@ -1781,6 +1818,24 @@ function subscribeToSession(
 		deliveredEntryObservers.delete(discordMessageId);
 		observer(userEntryId);
 	}
+
+	/**
+	 * One-shot watchers for the next user message to reach the session.
+	 *
+	 * Id-keyed observations above cannot serve prompts the bot sends itself: an
+	 * orphan wake has no Discord message id, yet its delivery still has to be
+	 * observable, because `sendUserMessage()` settles far too late to tell a
+	 * delivered wake from one that never left the process.
+	 */
+	const turnStartObservers = new Set<() => void>();
+
+	function notifyTurnStarted(): void {
+		if (turnStartObservers.size === 0) return;
+		for (const observer of [...turnStartObservers]) {
+			turnStartObservers.delete(observer);
+			observer();
+		}
+	}
 	// Captured at agent_end (synchronous, all messages appended) for use in .then()
 	let capturedAssistantEntryId: string | null = null;
 
@@ -1816,6 +1871,10 @@ function subscribeToSession(
 			case "message_start":
 				if (event.message.role === "user") {
 					delegationFreshness.noteUserMessage(channelId);
+					// Whatever sent this prompt, it is in the session now: wake watchers
+					// first, so a caller that only cares about delivery cannot be missed by
+					// the id-keyed bookkeeping below (an internal prompt has no id).
+					notifyTurnStarted();
 					// Capture pending discord info - entry id captured on message_end when appended
 					lastDiscordMessageId = pendingDiscordMsgId;
 					lastMessageIsReply = pendingIsReply;
@@ -2107,6 +2166,12 @@ function subscribeToSession(
 			// caller, and a second registration would mean two slots claiming the
 			// same message.
 			deliveredEntryObservers.set(discordMessageId, observer);
+		},
+		observeNextUserMessageStarted: (observer: () => void) => {
+			turnStartObservers.add(observer);
+			return () => {
+				turnStartObservers.delete(observer);
+			};
 		},
 	};
 }
@@ -3025,6 +3090,14 @@ async function main() {
 	 * The completion is re-evaluated just before sending: subscribing and creating a
 	 * session can take long enough for the normal delivery path to catch up, and a
 	 * second report would be a duplicate message.
+	 *
+	 * Invariant: a wake prompt that started a turn counts as delivered. The send
+	 * settles at `agent_end`, so a settle timeout is not evidence that nothing was
+	 * queued — reading it that way re-injected the same wake on every sweep, and
+	 * each retry spawned the background work that produced the next orphan.
+	 * Delivery is therefore observed on the turn-start signal
+	 * (src/orphan-wake-delivery.ts), and only a wake that never reached the
+	 * session may be retried - under a bounded budget.
 	 */
 	async function wakeOrphanedCompletion(
 		channelId: string,
@@ -3057,7 +3130,7 @@ async function main() {
 			return false;
 		}
 
-		ensureChannelSubscription(channelId, discordSession, channel);
+		const subscription = ensureChannelSubscription(channelId, discordSession, channel);
 
 		const tail = parseTranscriptTail(readTranscriptTail(currentTranscriptPath(channelId, discordSession)));
 		const finishedRun = newestFinishedRun(channelId);
@@ -3073,6 +3146,27 @@ async function main() {
 			return false;
 		}
 
+		// Retry budget, checked where the authoritative key exists: a wake that keeps
+		// failing to reach the session is a prompt loop, not a recovery.
+		const key = recheck.key ?? decision.key;
+		if (key) {
+			const budget = orphanWakeAttempts.check(key, Date.now());
+			if (budget.exhausted) {
+				console.error(
+					`[watchdog] ${channelId} orphan wake abandoned after ${budget.attempts} attempts ` +
+						`(key=${key}); not re-injecting. The completion stays unannounced.`
+				);
+				return false;
+			}
+			if (!budget.allowed) {
+				log(
+					`[watchdog] ${channelId} orphan wake backing off until ${new Date(budget.readyAt).toISOString()} ` +
+						`after ${budget.attempts} attempt(s)`
+				);
+				return false;
+			}
+		}
+
 		const prompt = buildWakePrompt({
 			runId: recheck.runId ?? finishedRun?.runId,
 			state: recheck.state ?? finishedRun?.state,
@@ -3083,15 +3177,25 @@ async function main() {
 
 		// An orphan wake is an internal prompt, but it still appends to the same
 		// tree, so it uses the same slot and metadata helper as user messages.
+		let delivery: WakeDeliveryOutcome | undefined;
 		const acceptance = await resolveInternalSend(
 			channelDeliveryGate.tryRun(channelId, INTERNAL_DELIVERY_GATE_WAIT_MS, async () => {
 				const leafBefore = discordSession.session.sessionManager.getLeafId();
-				await boundedInternalDelivery(
-					channelId,
-					"orphan wake prompt",
-					() => discordSession.session.sendUserMessage(prompt),
-					() => { void discordSession.abortModelActivities().catch(() => {}); }
-				);
+				const outcome = await deliverWakePrompt(() => discordSession.session.sendUserMessage(prompt), {
+					deliveryWindowMs: INTERNAL_DELIVERY_TIMEOUT_MS,
+					turnBudgetMs: userTurnDeliveryTimeoutMs,
+					// Without a subscriber there is no delivery signal to observe; the send
+					// then runs unbounded, which is what the old code did anyway.
+					observeTurnStart: (observer) =>
+						subscription?.observeNextUserMessageStarted(observer) ?? (() => {}),
+				});
+				if (outcome.kind === "undelivered") {
+					// Nothing reached the session, so the run must not keep mutating the tree
+					// that the next attempt will prompt into.
+					void discordSession.abortModelActivities().catch(() => {});
+					throw outcome.error;
+				}
+				delivery = outcome;
 				recordDeliveredMessage({
 					sessionDir,
 					channelId,
@@ -3107,14 +3211,31 @@ async function main() {
 			return false;
 		}
 		if (acceptance.kind === "rejected") {
-			// Nothing was queued, so the next sweep retries instead of marking it done.
+			const failed = key ? orphanWakeAttempts.recordFailure(key, Date.now()) : undefined;
+			if (failed?.exhausted) {
+				console.error(
+					`[watchdog] ${channelId} orphan wake abandoned after ${failed.attempts} attempts ` +
+						`(key=${key}); the completion stays unannounced: ${String(acceptance.error)}`
+				);
+				return false;
+			}
 			console.error(
-				`[watchdog] ${channelId} orphan completion wake rejected (will retry): ${String(acceptance.error)}`
+				`[watchdog] ${channelId} orphan completion wake rejected ` +
+					`(attempt ${failed?.attempts ?? 1}/${ORPHAN_WAKE_MAX_ATTEMPTS}, will retry): ${String(acceptance.error)}`
 			);
 			return false;
 		}
-		const key = recheck.key ?? decision.key;
-		if (key) orphanWakes.mark(key);
+		if (key) {
+			orphanWakes.mark(key);
+			orphanWakeAttempts.clear(key);
+		}
+		if (delivery?.kind === "started") {
+			// Delivered but not settled inside the budget: recorded, never re-injected.
+			console.warn(
+				`[watchdog] ${channelId} orphan wake turn still running after delivery ` +
+					`(budget ${userTurnDeliveryTimeoutMs}ms); recorded as delivered, not re-injecting`
+			);
+		}
 		console.warn(
 			`[watchdog] orphan completion run=${recheck.runId ?? finishedRun?.runId ?? "unknown"} channel=${channelId} ` +
 				`ageMs=${Date.now() - (recheck.wakeAt ?? decision.wakeAt ?? Date.now())} via=${recheck.detectedBy ?? "notify"}`
