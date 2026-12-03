@@ -45,6 +45,7 @@ import { isNonRetryableModelError, retryHintForModelError } from "./retry-policy
 import { splitMessagePreservingCodeBlocks, DISCORD_CHUNK_LIMIT } from "./message-chunker.ts";
 import { STALE_ASYNC_WORK_TIMEOUT_MS } from "./subagent-gate.ts";
 import { createPendingMessageStore, PENDING_MESSAGES_FILE } from "./pending-messages.ts";
+import { createDrainController, DRAIN_MARKER_FILENAME, defaultStateDir } from "./drain.ts";
 import {
 	evaluateIdleQueueRecovery,
 	partitionClearedMessages,
@@ -572,6 +573,133 @@ const pendingMessages = createPendingMessageStore(join(sessionDir, PENDING_MESSA
 // previous turn is still appending to that tree. See src/delivery-gate.ts.
 const channelDeliveryGate = createChannelDeliveryGate();
 
+//
+// Deploy drain: while `scripts/deploy.sh` replaces this process, nothing new may
+// start. The deploy script raises SIGUSR1, waits for the marker to report
+// `idle=1`, and lowers SIGUSR2 if it aborts; a signal was chosen over an HTTP
+// endpoint because the deploy already owns the unit. See src/drain.ts.
+const drain = createDrainController({ markerPath: join(defaultStateDir(), DRAIN_MARKER_FILENAME) });
+
+/**
+ * How often the drain marker is refreshed while draining.
+ *
+ * The deploy script treats a marker that stops advancing as a dead process and
+ * proceeds with the restart, so this only has to be much shorter than the
+ * script's staleness window (15s) and long enough to be free.
+ */
+const DRAIN_POLL_INTERVAL_MS = Number(process.env.PI_DISCORD_DRAIN_POLL_MS) || 2_000;
+
+/**
+ * Is this process safe to restart right now?
+ *
+ * Only live work counts: an active turn, a subagent child (sync or async), a
+ * tool call in flight, a held delivery slot or a reply still in the send queue.
+ *
+ * Parked messages, the `/queue` prompt list and scheduled jobs are deliberately
+ * excluded: they are durable on disk and the next process replays them, so
+ * waiting for them would block the deploy on exactly the work that is safe to
+ * postpone. Reporting `idle=1` with messages parked is correct, not a leak.
+ */
+function describeDrainIdle(): { idle: boolean; reason: string } {
+	for (const channelId of sessionStore.keys()) {
+		const discordSession = sessionStore.get(channelId);
+		if (!discordSession) continue;
+		if (discordSession.isModelActive()) return { idle: false, reason: `${channelId} model active` };
+		if (discordSession.hasActiveSubagentWork()) return { idle: false, reason: `${channelId} subagent work running` };
+		if (inFlightTools.size(channelId) > 0) return { idle: false, reason: `${channelId} tool call in flight` };
+		if (channelDeliveryGate.snapshot(channelId).busy) return { idle: false, reason: `${channelId} delivery slot held` };
+		if (sendQueue.pendingCount(channelId) > 0) return { idle: false, reason: `${channelId} replies still sending` };
+	}
+	return { idle: true, reason: "idle" };
+}
+
+/** Refresh the marker with the current idle verdict (no-op when not draining). */
+function refreshDrainMarker(): void {
+	if (!drain.isDraining()) return;
+	const { idle, reason } = describeDrainIdle();
+	drain.reportIdle(idle, reason);
+}
+
+/**
+ * Enter drain mode: refuse to start anything new, let running work finish.
+ *
+ * Idempotent — a repeated SIGUSR1 only refreshes the marker, so the deploy
+ * script can signal freely without knocking the process out of drain.
+ */
+function enterDrain(source: string): void {
+	const started = drain.drain(source);
+	if (started) {
+		console.warn(
+			`[drain] draining: no new turns will be accepted (${source}) - running work may finish, ` +
+				`parked messages replay after the restart`
+		);
+	} else {
+		console.warn(`[drain] ${source}: already draining, marker refreshed`);
+	}
+	// A parked channel must not keep showing "typing…": the indicator is driven by
+	// turn events, and no turn is starting while draining.
+	for (const channelId of [...typingStates.keys()]) {
+		resetTypingState(channelId);
+		typingManager.hide(channelId);
+	}
+	refreshDrainMarker();
+}
+
+/** Leave drain mode and remove the marker so the deploy script stops waiting. */
+function leaveDrain(source: string): void {
+	if (!drain.isDraining()) {
+		drain.clearMarker();
+		return;
+	}
+	drain.undrain();
+	console.warn(`[drain] undrained (${source}): accepting turns again`);
+}
+
+/**
+ * Keep the marker's `updatedMs` advancing while draining.
+ *
+ * The deploy script reads a frozen marker as "the process is gone" and stops
+ * waiting, so this timer is what makes the drain self-limiting: no matter what
+ * a wedged run does, the deploy can always proceed.
+ */
+const drainPoll = setInterval(refreshDrainMarker, DRAIN_POLL_INTERVAL_MS);
+drainPoll.unref?.();
+
+/**
+ * Persist a user message that must not reach the agent yet, so the next process
+ * replays it instead of losing it.
+ *
+ * The single park path: the message handler's admission check, the drain gate and
+ * a busy delivery slot all land here, so there is one durable queue and one
+ * replay loop (`replayPendingMessages`). Returns false when the message carries
+ * no text (attachments only) and therefore cannot be replayed.
+ */
+function parkUserMessage(
+	channelId: string,
+	message: {
+		id: string;
+		content?: string | null;
+		reference?: { messageId?: string } | null;
+		author?: { id?: string; username?: string } | null;
+	},
+	reason: string
+): boolean {
+	const text = message.content ?? "";
+	if (!text.trim()) return false;
+	pendingMessages.add({
+		channelId,
+		discordMessageId: message.id,
+		authorId: message.author?.id,
+		authorName: message.author?.username,
+		content: text,
+		isReply: !!message.reference,
+		queuedAt: Date.now(),
+		parentDiscordMessageId: message.reference?.messageId,
+		reason,
+	});
+	return true;
+}
+
 // Detached subagents survive an interrupt; a result that lands after a newer
 // user message is stale and needs parent reconciliation before being presented.
 const delegationFreshness = createDelegationFreshnessTracker();
@@ -926,6 +1054,14 @@ function startSessionKeeper(deps: {
 	async function fireMissedScheduledJobs(chId: string, jobs: any[]): Promise<void> {
 		const discordSession = sessionStore.get(chId);
 		if (!discordSession) return;
+		// Drain (deploy in progress): a scheduled prompt starts a run, so the whole
+		// catch-up pass waits. Nothing is advanced here — `lastRun`/`nextRun` are only
+		// written after the decision to fire — so the slot is still found missing by
+		// the next process and fires from its catch-up instead of being skipped.
+		if (drain.isDraining()) {
+			log(`[drain] skipped ${jobs.length} scheduled job(s) for ${chId}: draining`);
+			return;
+		}
 		const sessionId = discordSession.session.getSessionStats().sessionId;
 		const now = Date.now();
 
@@ -1021,6 +1157,12 @@ function startSessionKeeper(deps: {
 	 * enabled jobs, subscribe them, and catch up any missed runs.
 	 */
 	async function runScheduledCheck(): Promise<void> {
+		// Drain (deploy in progress): the keeper both creates sessions and fires
+		// catch-ups, neither of which may happen while the process is being replaced.
+		if (drain.isDraining()) {
+			log("[drain] skipped scheduled-check pass: draining for deploy");
+			return;
+		}
 		const path = join(process.cwd(), ".pi", "schedule-prompts.json");
 		if (!existsSync(path)) return;
 
@@ -1477,6 +1619,13 @@ async function dispatchNextQueuedPrompt(
 ): Promise<void> {
 	const queue = promptQueue.get(channelId);
 	if (!queue || queue.length === 0) return;
+	// Drain (deploy in progress): a queued prompt starts a new run, so it waits.
+	// Nothing is consumed here — the prompt stays in the durable queue for the next
+	// message, the next idle dispatch, or the next process.
+	if (drain.isDraining()) {
+		log(`[drain] skipped queued prompt for ${channelId}: ${queue.length} prompt(s) stay queued`);
+		return;
+	}
 	const nextPrompt = queue.shift();
 	if (!nextPrompt) return;
 	promptQueue.set(channelId, queue);
@@ -1967,8 +2116,13 @@ function subscribeToSession(
 // ============================================================================
 
 async function main() {
+	// Clear the deploy drain marker before anything else: it is only meaningful for
+	// the process that wrote it, and a marker left by a killed predecessor would
+	// make the next deploy wait for a drain request that nobody can complete.
+	drain.clearMarker();
 	console.log("[discord] Starting pi-discord bot...");
 	console.log(`[discord] Session directory: ${sessionDir}`);
+	console.log(`[discord] Deploy drain marker: ${drain.markerPath} (SIGUSR1 drains, SIGUSR2 releases)`);
 
 	// =========================================================================
 	// Initialize Discord Client
@@ -2876,6 +3030,13 @@ async function main() {
 		channelId: string,
 		decision: OrphanCompletionDecision
 	): Promise<boolean> {
+		// Drain (deploy in progress): an orphan wake is a prompt, so it waits. The
+		// run stays unannounced and the next process's sweep owns it — this is the
+		// path that must not race a restart, not a lost completion.
+		if (drain.isDraining()) {
+			log(`[drain] skipped orphan completion wake for ${channelId}: draining`);
+			return false;
+		}
 		const channel = await fetchChannelObject(channelId);
 		if (!channel) {
 			log(`[watchdog] ${channelId} orphan completion cannot be announced: channel unavailable`);
@@ -3124,6 +3285,12 @@ async function main() {
 	async function replayPendingMessages(channelId: string): Promise<number> {
 		const parked = pendingMessages.forChannel(channelId);
 		if (parked.length === 0) return 0;
+		// Drain (deploy in progress): replay starts a run, so it waits. The messages
+		// are already durable, and the next process replays them on startup.
+		if (drain.isDraining()) {
+			log(`[drain] skipped replay of ${parked.length} parked message(s) for ${channelId}: draining`);
+			return 0;
+		}
 		// The 60s sweep runs fire-and-forget: without this guard a slow replay (it
 		// used to await an unbounded abort) overlapped the next tick and re-sent the
 		// same parked snapshot.
@@ -3681,6 +3848,13 @@ async function main() {
 		channel: DMChannel | TextChannel | NewsChannel,
 		discordSession: DiscordSession
 	): Promise<void> {
+		// Drain (deploy in progress): do not dispatch and do not arm the settle
+		// recheck — it would keep a timer alive across the restart for no benefit.
+		// The prompt stays in the durable queue for the next message or process.
+		if (drain.isDraining()) {
+			log(`[drain] skipped queued prompt dispatch for ${channelId}: draining`);
+			return;
+		}
 		let decision = decideIdlePromptQueueDispatch({
 			modelActive: discordSession.isModelActive(),
 			parkedMessages: pendingMessages.forChannel(channelId).length,
@@ -3756,6 +3930,25 @@ async function main() {
 		// messages (slash/!/..) are handled below and show typing only where
 		// they actually trigger work.
 		const messageContent = message.content?.trim() ?? "";
+
+		// Drain (deploy in progress): nothing new may start. Park first, before the
+		// session lookup and the typing indicator, so a deploy does not leave a
+		// "typing…" indicator on a channel that is deliberately idle. /exit above
+		// stays reachable because it is the only way out of a wedged process.
+		if (drain.isDraining()) {
+			const parked = parkUserMessage(channelId, message, "draining");
+			log(
+				`[drain] skipped message ${message.id} for ${channelId}: ${parked ? "parked for replay" : "no text, could not be parked"}`
+			);
+			if (!parked) {
+				await sendToDiscord(
+					channel as DMChannel | TextChannel | NewsChannel,
+					"🌙 Restarting to deploy an update — please resend your message in a moment."
+				).catch(() => {});
+			}
+			return;
+		}
+
 		if (!messageContent.startsWith("/") && !messageContent.startsWith("!")) {
 			applyTypingEvent(channelId, { type: "turn_start" });
 		}
@@ -4765,23 +4958,11 @@ async function main() {
 		});
 
 		const parkForReplay = (reason: string): boolean => {
-			const parkedText = message.content ?? "";
-			if (!parkedText.trim()) {
+			const parked = parkUserMessage(channelId, message, reason);
+			if (!parked) {
 				log(`[${channelId}] Message ${message.id} has no text (attachments only) and cannot be parked for replay`);
-				return false;
 			}
-			pendingMessages.add({
-				channelId,
-				discordMessageId: message.id,
-				authorId: message.author?.id,
-				authorName: message.author?.username,
-				content: parkedText,
-				isReply: !!message.reference,
-				queuedAt: Date.now(),
-				parentDiscordMessageId: message.reference?.messageId,
-				reason,
-			});
-			return true;
+			return parked;
 		};
 
 		const deliver = async (): Promise<void> => {
@@ -4943,6 +5124,10 @@ async function main() {
 	async function shutdown() {
 		log("Shutting down...");
 
+		// The marker is a claim about a live process; a dead process must not leave
+		// one behind or the next deploy waits on a bot that is already gone.
+		leaveDrain("shutdown");
+
 		// Flush anything that only lives in memory. Parked user messages are
 		// already on disk (persisted before they reached the SDK); the /queue
 		// prompt list is only written on mutation, so flush it here to be safe.
@@ -4976,6 +5161,13 @@ async function main() {
 
 	process.on("SIGINT", shutdown);
 	process.on("SIGTERM", shutdown);
+
+	// Deploy signals. SIGUSR1 is raised by scripts/deploy.sh before it waits for
+	// idleness, SIGUSR2 lowers it again when the deploy aborts before the restart.
+	// Both have a *terminating* default action in POSIX, so they are handled here
+	// unconditionally: a handler is what makes them safe, not the drain logic.
+	process.on("SIGUSR1", () => enterDrain("SIGUSR1"));
+	process.on("SIGUSR2", () => leaveDrain("SIGUSR2"));
 
 	// Restore persisted prompt queues from disk
 	loadPromptQueue();
@@ -5031,6 +5223,13 @@ async function main() {
 	// wedged channel recovers on its own instead of silently swallowing every
 	// message until the process is restarted.
 	async function runSelfHealSweep(): Promise<void> {
+		// Drain (deploy in progress): recovery disposes sessions and replay starts
+		// runs, so the whole sweep stands down. A wedged channel is exactly what the
+		// restart is for, and the next process picks the work up from disk.
+		if (drain.isDraining()) {
+			log("[drain] skipped self-heal sweep: draining for deploy");
+			return;
+		}
 		const releasedChannels = sweepStaleBackgroundWork();
 		const candidates = new Set([
 			...releasedChannels,
