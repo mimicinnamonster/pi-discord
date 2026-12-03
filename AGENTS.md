@@ -51,6 +51,9 @@ gotchas, and the update procedure.
 
 - `src/index.ts` - Main bot entry point with Discord client setup
 - `src/session-store.ts` - Session management (pi agent sessions per channel)
+- `src/drain.ts` - Deploy drain mode: `SIGUSR1` quiesces the bot (no new turns,
+  jobs, replays or orphan wakes), `SIGUSR2` releases it, and the marker file it
+  writes is what `scripts/deploy.sh` waits on before restarting
 - `src/branch-manager.ts` - Discord reply tree ↔ pi session tree mapping
 - `src/typing-manager.ts` - Typing indicator management
 - `src/token-stats.ts` - Token utilization statistics

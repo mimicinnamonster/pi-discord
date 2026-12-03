@@ -45,6 +45,16 @@ FORCE=0
 SKIP_BUILD=0
 DRY_RUN=0
 USER_SCOPE=0
+# Where the bot publishes its drain marker. Written by src/drain.ts, read here to
+# wait on a definite condition instead of guessing at idleness. Intentional: the
+# tilde must survive to the remote shell, which expands it.
+# shellcheck disable=SC2088
+STATE_MARKER="~/.pi-discord/draining"
+# How long the marker may go without a refresh before it is read as "the process
+# is not polling" (dead or a revision without drain support). The bot refreshes
+# it every 2s, so this is several missed ticks.
+DRAIN_STALE_MS="${PI_DEPLOY_DRAIN_STALE_MS:-15000}"
+DRAIN_POLL_INTERVAL=3
 # How long to wait for a readiness line after the restart. Generous by
 # default: systemd reports the start before Node has finished loading the
 # dependency graph, and a memory-tight host can take well over a minute to get
@@ -65,6 +75,7 @@ Options:
   --unit NAME        systemd unit (default: pi-discord)
   --max-wait SECS    how long to wait for in-flight runs (default: 300)
   --force            restart even if a run is in flight (may lose a completion)
+  --state-marker P   remote drain marker (default: ~/.pi-discord/draining)
   --skip-build       skip the `npm run build` (tsc) gate
   --user             drive a systemd user unit (systemctl --user, no sudo)
   --dry-run          print the remote commands, change nothing
@@ -73,9 +84,18 @@ Options:
 Environment:
   PI_DEPLOY_SMOKE_TIMEOUT  seconds to wait for a readiness line after the
                            restart (default: 180)
+  PI_DEPLOY_DRAIN_STALE_MS how long a drain marker may go unrefreshed before the
+                           process is treated as gone (default: 15000)
 
 The remote checkout must be clean and is never stashed or committed to; run
-git pull by hand if it is dirty. Exit codes: 0 deployed and verified, 1 deploy
+git pull by hand if it is dirty.
+
+The bot is drained (SIGUSR1) before the pull: it stops starting new turns,
+scheduled runs, replays and orphan wakes, lets running work finish, and reports
+`idle=1` in the marker file once nothing is in flight. That is why a deploy no
+longer has to choose between waiting out a 30-minute drain and `--force`. A
+revision without drain support is detected and the old wait-for-idle guard is
+used instead. Exit codes: 0 deployed and verified, 1 deploy
 or smoke test failed (old revision restored), 2 still busy after --max-wait
 (nothing changed), 3 missing prerequisite or bad usage.
 USAGE
@@ -87,6 +107,7 @@ while [ $# -gt 0 ]; do
     --path) REMOTE_PATH="${2:?--path needs a value}"; shift 2 ;;
     --unit) UNIT="${2:?--unit needs a value}"; shift 2 ;;
     --max-wait) MAX_WAIT="${2:?--max-wait needs a value}"; shift 2 ;;
+    --state-marker) STATE_MARKER="${2:?--state-marker needs a value}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --user) USER_SCOPE=1; shift ;;
@@ -170,29 +191,110 @@ if [ "$DRY_RUN" -eq 0 ]; then
   esac
 fi
 
-# --- 2. wait for idle -------------------------------------------------------
-# Reuses the guard's logic so a live subagent run is never killed; that guard
-# only waits on runs that are queued/running *with a live pid*.
-idle_args="--check-only --max-wait $MAX_WAIT --unit $UNIT"
-idle_note=""
-if [ "$FORCE" -eq 1 ]; then
-  idle_args="$idle_args --force"
-  idle_note=" --force"
-fi
-if [ "$USER_SCOPE" -eq 1 ]; then
-  idle_args="$idle_args --user"
-fi
-log "waiting for idle (up to ${MAX_WAIT}s${idle_note})"
-set +e
-remote "cd $REMOTE_PATH && ./scripts/restart-when-idle.sh $idle_args"
-idle_rc=$?
-set -e
-if [ "$idle_rc" -ne 0 ]; then
-  if [ "$idle_rc" -eq 2 ]; then
-    echo "deploy: still busy after ${MAX_WAIT}s - nothing changed. Re-run with --force to override." >&2
-    exit 2
+# --- 2. drain, then wait for idle ------------------------------------------
+# Draining is what makes the idle wait reachable: without it the bot keeps
+# accepting turns, firing scheduled runs, replaying parked messages and waking
+# orphaned completions for the whole deploy window, so the guard either times out
+# or the deploy falls back to --force and kills a run whose completion can then
+# never be announced.
+#
+# Two conditions, in order of preference:
+#   1. drain via SIGUSR1 and wait for the marker's `idle=1` (a definite, bot-side
+#      answer that includes subagent work, tool calls and held slots),
+#   2. the legacy run-idle guard, used when the running revision has no drain
+#      support (the very first deploy of this feature) or when its marker goes
+#      stale because the process is not polling.
+#
+# Un-draining on exit is mandatory: a failed deploy must not leave the bot
+# refusing messages until someone notices.
+DRAINED=0
+undrain() {
+  if [ "$DRAINED" -eq 1 ]; then
+    log "un-draining $UNIT (deploy stopped before the restart)"
+    remote "$SYSCTL kill -s USR2 $UNIT" || true
+    DRAINED=0
   fi
-  die "idle check failed (exit $idle_rc) - nothing changed"
+}
+trap undrain EXIT
+
+DRAIN_USED=0
+# A marker is only as trustworthy as its arithmetic: a hand-edited or truncated
+# file must cost a fallback, never a shell error under `set -e`.
+is_epoch_ms() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+if [ "$FORCE" -eq 1 ]; then
+  log "drain: skipped (--force)"
+elif [ "$DRY_RUN" -eq 1 ]; then
+  log "drain: SIGUSR1 -> $UNIT, then wait for idle=1 in $STATE_MARKER (up to ${MAX_WAIT}s)"
+  printf '  [dry-run] ssh %s %q\n' "$HOST" "$SYSCTL kill -s USR1 $UNIT"
+elif [ "$(capture "cd $REMOTE_PATH && grep -qs SIGUSR1 src/index.ts && echo yes || echo no")" != "yes" ]; then
+  log "drain: running revision has no drain support - using the run-idle guard"
+else
+  log "drain: SIGUSR1 -> $UNIT (waiting up to ${MAX_WAIT}s for idle=1)"
+  remote "$SYSCTL kill -s USR1 $UNIT"
+  DRAINED=1
+  deadline=$(( $(date +%s) + MAX_WAIT ))
+  while :; do
+    marker="$(capture "cat $STATE_MARKER 2>/dev/null || true")"
+    if [ -z "$marker" ]; then
+      log "drain: marker absent after SIGUSR1 - falling back to the run-idle guard"
+      break
+    fi
+    drain_idle="$(printf '%s\n' "$marker" | sed -n 's/^idle=//p' | head -1)"
+    drain_updated="$(printf '%s\n' "$marker" | sed -n 's/^updatedMs=//p' | head -1)"
+    drain_reason="$(printf '%s\n' "$marker" | sed -n 's/^reason=//p' | head -1)"
+    if [ "$drain_idle" = "1" ]; then
+      log "drain: idle confirmed by the bot"
+      DRAIN_USED=1
+      break
+    fi
+    # A marker that stops advancing means nobody is polling it (dead process, or
+    # a revision that ignores SIGUSR1). Proceeding is correct in both cases:
+    # waiting on a frozen file can only burn --max-wait.
+    if is_epoch_ms "$drain_updated"; then
+      now_ms="$(capture 'date +%s%3N')"
+      if is_epoch_ms "$now_ms" && [ "$(( now_ms - drain_updated ))" -gt "$DRAIN_STALE_MS" ]; then
+        log "drain: marker is $(( now_ms - drain_updated ))ms old - the process is not polling, using the run-idle guard"
+        break
+      fi
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "deploy: still busy after ${MAX_WAIT}s (drain not idle: ${drain_reason:-unknown}) - nothing changed. Re-run with --force to override." >&2
+      exit 2
+    fi
+    sleep "$DRAIN_POLL_INTERVAL"
+  done
+fi
+
+# The bot reported idle: nothing is in flight, including the subagent work the
+# run-idle guard below cannot see. Its own view is strictly better information,
+# so the legacy guard is skipped rather than consulted and argued with.
+if [ "$DRAIN_USED" -eq 0 ]; then
+  idle_args="--check-only --max-wait $MAX_WAIT --unit $UNIT"
+  idle_note=""
+  if [ "$FORCE" -eq 1 ]; then
+    idle_args="$idle_args --force"
+    idle_note=" --force"
+  fi
+  if [ "$USER_SCOPE" -eq 1 ]; then
+    idle_args="$idle_args --user"
+  fi
+  log "waiting for idle (up to ${MAX_WAIT}s${idle_note})"
+  set +e
+  remote "cd $REMOTE_PATH && ./scripts/restart-when-idle.sh $idle_args"
+  idle_rc=$?
+  set -e
+  if [ "$idle_rc" -ne 0 ]; then
+    if [ "$idle_rc" -eq 2 ]; then
+      echo "deploy: still busy after ${MAX_WAIT}s - nothing changed. Re-run with --force to override." >&2
+      exit 2
+    fi
+    die "idle check failed (exit $idle_rc) - nothing changed"
+  fi
 fi
 
 # --- 3. rollback point ------------------------------------------------------
@@ -221,6 +323,9 @@ fi
 START="$(capture "date +%s")"
 log "restarting $UNIT"
 remote "$SYSCTL restart $UNIT"
+# The restart replaced the process that owned the drain state: never signal it
+# (or its replacement, which is not draining) with USR2.
+DRAINED=0
 
 # --- 7. boot smoke test -----------------------------------------------------
 # systemd still says "active" for a bot that crashed after startup, so require
@@ -276,3 +381,10 @@ fi
 HEAD="$(capture "cd $REMOTE_PATH && git rev-parse --short HEAD")"
 MAIN_PID="$(capture "$SYSCTL show $UNIT -p MainPID --value")"
 log "deployed $HEAD (MainPID $MAIN_PID)"
+
+# The new process clears the marker on startup. A leftover one means the drain
+# state outlived its owner; it costs the next deploy up to PI_DEPLOY_DRAIN_STALE_MS
+# of waiting before it is read as stale, so report it rather than hide it.
+if [ "$DRY_RUN" -eq 0 ] && [ "$(capture "test -e $STATE_MARKER && echo present || echo absent")" = "present" ]; then
+  log "warning: drain marker still present at $STATE_MARKER - the new process did not clear it"
+fi

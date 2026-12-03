@@ -77,5 +77,27 @@ check "smoke timeout honours PI_DEPLOY_SMOKE_TIMEOUT" \
   "240" \
   "$(PI_DEPLOY_SMOKE_TIMEOUT=240 smoke_window)"
 
+# The bot must be quiesced before the idle wait, not during it: without the drain
+# signal a deploy races the turns, scheduled runs and replays the bot keeps
+# starting, which is how it used to end up in "still busy" or --force.
+drain_line() {
+  "$SCRIPT_DIR/deploy.sh" --host dummy --dry-run 2>/dev/null \
+    | grep -c 'drain: SIGUSR1 -> .*then wait for idle=1' || true
+}
+
+check "dry-run announces the drain before the idle wait" \
+  "1" \
+  "$(drain_line)"
+
+# --force stays the escape hatch: no drain, no wait.
+force_skips_drain() {
+  "$SCRIPT_DIR/deploy.sh" --host dummy --dry-run --force 2>/dev/null \
+    | grep -c 'drain: skipped (--force)' || true
+}
+
+check "--force skips the drain" \
+  "1" \
+  "$(force_skips_drain)"
+
 printf '\n%s checks, %s failed\n' "$checks" "$failures"
 [ "$failures" -eq 0 ] || exit 1

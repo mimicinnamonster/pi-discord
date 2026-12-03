@@ -258,6 +258,7 @@ host on a revision that does not boot:
 ./scripts/deploy.sh --host oracle --max-wait 600   # wait longer for in-flight runs
 ./scripts/deploy.sh --host oracle --force          # restart even if a run is live
 ./scripts/deploy.sh --host oracle --skip-build     # skip the tsc gate
+./scripts/deploy.sh --host oracle --state-marker /tmp/draining  # non-default marker
 ```
 
 The readiness poll waits 180 s by default, because systemd reports the start
@@ -270,10 +271,46 @@ PI_DEPLOY_SMOKE_TIMEOUT=300 ./scripts/deploy.sh --host oracle
 ```
 
 It goes, in order: refuse a dirty remote checkout (never stashes or commits
-there) → wait for idle → record the current HEAD as the rollback point →
-`git pull --ff-only` → `npm run build` (the `tsc` gate) → restart → poll for a
-`Bot is ready` / `Bot logged in` line written *after* the restart → on failure
-`git reset --hard` the old revision, restart it, and exit non-zero.
+there) → **drain** the bot and wait for it to confirm it is idle → record the
+current HEAD as the rollback point → `git pull --ff-only` → `npm run build` (the
+`tsc` gate) → restart → poll for a `Bot is ready` / `Bot logged in` line written
+*after* the restart → on failure `git reset --hard` the old revision, restart it,
+and exit non-zero.
+
+#### Drain: the bot stops working while it is being replaced
+
+Waiting for idle is not enough on its own — the bot keeps *starting* work during
+the deploy window (turns, scheduled jobs, parked-message replays, orphan wakes),
+so the guard used to time out ("still busy after 300s") or the deploy fell back
+to `--force` and killed a run whose completion could then never be announced.
+
+So `deploy.sh` first sends `SIGUSR1` to the unit. The bot then:
+
+- refuses to start anything new — user messages are parked to the durable
+  pending-message store, and queued prompts, scheduled catch-ups, parked replays,
+  orphan wakes and the self-heal sweep all stand down (each logs `[drain] skipped …`)
+- lets whatever is already running finish, and stops typing indicators
+- publishes `~/.pi-discord/draining` (`$PI_DISCORD_STATE_DIR` overrides) with
+  `draining=1`, `pid`, `sinceMs`, `updatedMs`, `idle`, `reason`, refreshed every 2 s
+
+The deploy waits for `idle=1`, which is the bot's own verdict over live work only:
+active turn, subagent child, tool call in flight, held delivery slot, unsent
+replies. Parked messages, the `/queue` list and scheduled jobs are **not** part of
+it — they are durable and replay in the next process, so waiting for them would
+block the deploy on exactly the work that is safe to postpone.
+
+Safety properties, in order of importance:
+
+- `SIGUSR2` un-drains. `deploy.sh` sends it on any exit before the restart, so a
+  failed preflight or build gate never leaves the bot refusing messages.
+- A marker that stops advancing is read as "the process is not polling" after
+  `PI_DEPLOY_DRAIN_STALE_MS` (default 15000) and the deploy proceeds to the
+  restart — a wedged run can cost `--max-wait`, never more.
+- A revision without drain support is detected before the pull (`grep SIGUSR1` in
+  the remote checkout) and falls back to `restart-when-idle.sh` instead of
+  signalling a process whose default SIGUSR1 action is to terminate.
+- The new process clears a stale marker on startup.
+- `--force` skips the drain entirely and restarts immediately.
 
 Both middle gates matter because the unit runs `node src/index.ts` directly
 (Node type stripping, no compiled output). `tsc` catches syntax Node's strip-only
@@ -285,8 +322,9 @@ for a process that crashed after startup.
 **Never restart while a subagent run is in flight.** A background run reports its
 result through the process that started it; restarting mid-run kills the runner
 before it can announce anything, which leaves a completion nobody is waiting for
-(the bot then stays silent until someone prompts it). `deploy.sh` waits for that,
-and the guard is also usable on its own:
+(the bot then stays silent until someone prompts it). Draining prevents this by
+letting the run finish, and for the paths outside a deploy the guard is also
+usable on its own:
 
 ```bash
 ./scripts/restart-when-idle.sh                 # waits, then restarts
