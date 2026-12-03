@@ -33,6 +33,13 @@ export async function resolveInternalSend<T>(
 	}
 }
 
+/** Whether a channel's slot is held, and for how long, for recovery logging. */
+export interface ChannelDeliveryGateSnapshot {
+	busy: boolean;
+	/** Milliseconds the current holder has owned the slot; 0 when idle. */
+	heldForMs: number;
+}
+
 export interface ChannelDeliveryGate {
 	/**
 	 * Wait at most `timeoutMs`; when the slot cannot be acquired in time the
@@ -45,6 +52,26 @@ export interface ChannelDeliveryGate {
 		timeoutMs: number,
 		work: () => Promise<T>
 	): Promise<{ acquired: true; value: T } | { acquired: false }>;
+
+	/**
+	 * Drop a channel's slot without waiting for its holder to release.
+	 *
+	 * Recovery-only escape hatch. When the holder belongs to a session that has
+	 * been disposed, it can never release on its own: its release runs in a
+	 * `finally` that is waiting on the settle path the disposal abandoned, and
+	 * that path waits on an `agent_end` drain that a detached subagent run can
+	 * hold open indefinitely. Without this the channel stays dead after a
+	 * recovery - every new prompt parks and every replay fails - even though
+	 * nothing the bot can reach still owns the slot.
+	 *
+	 * Safe against that abandoned holder: `release` is idempotent, and cleanup
+	 * only deletes the tail entry it installed, so a late release cannot evict
+	 * the slot a newer holder is using.
+	 */
+	reset(channelId: string): void;
+
+	/** Current holder state, for the recovery snapshot. */
+	snapshot(channelId: string): ChannelDeliveryGateSnapshot;
 }
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
@@ -53,6 +80,12 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
 
 export function createChannelDeliveryGate(): ChannelDeliveryGate {
 	const tails = new Map<string, Promise<void>>();
+	/**
+	 * When each channel's slot was actually handed to a holder, keyed by a token
+	 * that identifies the holder. The token, not the timestamp, is the identity:
+	 * two holders can claim in the same millisecond.
+	 */
+	const busySince = new Map<string, { token: object; since: number }>();
 
 	function nextSlot(channelId: string): {
 		previous: Promise<void>;
@@ -89,12 +122,29 @@ export function createChannelDeliveryGate(): ChannelDeliveryGate {
 				void slot.previous.then(slot.release);
 				return { acquired: false };
 			}
+			// Stamped only for the holder that owns the slot: a caller parked behind a
+			// wedged one is not what the recovery snapshot is asking about.
+			const token = {};
+			busySince.set(channelId, { token, since: Date.now() });
 			try {
 				return { acquired: true as const, value: await work() };
 			} finally {
 				slot.release();
 				cleanup(channelId, slot.chained);
+				// Only the holder that still owns the token clears it: after a reset the
+				// token belongs to a newer holder, and this one is abandoned.
+				if (busySince.get(channelId)?.token === token) busySince.delete(channelId);
 			}
+		},
+
+		reset(channelId) {
+			tails.delete(channelId);
+			busySince.delete(channelId);
+		},
+
+		snapshot(channelId) {
+			const held = busySince.get(channelId);
+			return { busy: held !== undefined, heldForMs: held ? Date.now() - held.since : 0 };
 		},
 	};
 }

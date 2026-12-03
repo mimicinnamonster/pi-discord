@@ -116,4 +116,67 @@ describe("per-channel delivery gate", () => {
 		expect(next).toEqual({ acquired: true, value: "next" });
 		expect(Date.now() - started).toBeLessThan(100);
 	});
+
+	it("reset lets a new holder acquire while the abandoned holder never settles", async () => {
+		const gate = createChannelDeliveryGate();
+		// A holder that will never settle: this is the disposed session's send.
+		void gate.tryRun("a", 1_000, () => new Promise<void>(() => {}));
+		// Acquisition lands on the next turn of the microtask queue, not synchronously.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(gate.snapshot("a").busy).toBe(true);
+
+		// Without reset the channel is dead: acquisition times out.
+		expect(await gate.tryRun("a", 5, async () => "blocked")).toEqual({ acquired: false });
+
+		gate.reset("a");
+		expect(gate.snapshot("a").busy).toBe(false);
+
+		const next = await gate.tryRun("a", 20, async () => "after-reset");
+		expect(next).toEqual({ acquired: true, value: "after-reset" });
+	});
+
+	it("a late release from the reset holder cannot evict the new holder's slot", async () => {
+		const gate = createChannelDeliveryGate();
+		let releaseAbandoned!: () => void;
+		void gate.tryRun("a", 1_000, () => new Promise<void>((resolve) => {
+			releaseAbandoned = resolve;
+		}));
+		gate.reset("a");
+
+		let releaseNew!: () => void;
+		const newHolder = gate.tryRun("a", 1_000, () => new Promise<string>((resolve) => {
+			releaseNew = () => resolve("new");
+		}));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(gate.snapshot("a").busy).toBe(true);
+
+		// The abandoned holder settles after the reset: its cleanup must not delete
+		// the tail the new holder installed.
+		releaseAbandoned();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(gate.snapshot("a").busy).toBe(true);
+
+		// A third prompt still has to wait for the new holder, not cut in front of it.
+		expect(await gate.tryRun("a", 5, async () => "third")).toEqual({ acquired: false });
+
+		releaseNew();
+		expect(await newHolder).toEqual({ acquired: true, value: "new" });
+		expect(gate.snapshot("a").busy).toBe(false);
+	});
+
+	it("reports holder age in the snapshot", async () => {
+		const gate = createChannelDeliveryGate();
+		expect(gate.snapshot("a")).toEqual({ busy: false, heldForMs: 0 });
+		let release!: () => void;
+		const holder = gate.tryRun("a", 1_000, () => new Promise<void>((resolve) => {
+			release = resolve;
+		}));
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		const snapshot = gate.snapshot("a");
+		expect(snapshot.busy).toBe(true);
+		expect(snapshot.heldForMs).toBeGreaterThanOrEqual(20);
+		release();
+		await holder;
+		expect(gate.snapshot("a")).toEqual({ busy: false, heldForMs: 0 });
+	});
 });
