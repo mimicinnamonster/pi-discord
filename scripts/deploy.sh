@@ -128,8 +128,12 @@ fi
 
 if [ "$USER_SCOPE" -eq 1 ]; then
   SYSCTL="systemctl --user"
+  SYSTEMCTL_QUERY="systemctl --user"
 else
   SYSCTL="sudo -n systemctl"
+  # Read-only queries need no privileges, and the drain signal must not depend on
+  # sudoers covering it: see scripts/lib/signal-unit.sh.
+  SYSTEMCTL_QUERY="systemctl"
 fi
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
@@ -137,6 +141,8 @@ SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/checkout-guard.sh
 . "$SCRIPT_DIR/lib/checkout-guard.sh"
+# shellcheck source=lib/signal-unit.sh
+. "$SCRIPT_DIR/lib/signal-unit.sh"
 
 log() { printf 'deploy: %s\n' "$*"; }
 die() { printf 'deploy: %s\n' "$*" >&2; exit 1; }
@@ -211,7 +217,8 @@ DRAINED=0
 undrain() {
   if [ "$DRAINED" -eq 1 ]; then
     log "un-draining $UNIT (deploy stopped before the restart)"
-    remote "$SYSCTL kill -s USR2 $UNIT" || true
+    remote "$(signal_snippet "$SYSTEMCTL_QUERY" "$UNIT" USR2)" \
+      || log "warning: SIGUSR2 could not be delivered to $UNIT - it may still be draining"
     DRAINED=0
   fi
 }
@@ -230,12 +237,14 @@ if [ "$FORCE" -eq 1 ]; then
   log "drain: skipped (--force)"
 elif [ "$DRY_RUN" -eq 1 ]; then
   log "drain: SIGUSR1 -> $UNIT, then wait for idle=1 in $STATE_MARKER (up to ${MAX_WAIT}s)"
-  printf '  [dry-run] ssh %s %q\n' "$HOST" "$SYSCTL kill -s USR1 $UNIT"
+  printf '  [dry-run] ssh %s %s\n' "$HOST" "$(signal_snippet "$SYSTEMCTL_QUERY" "$UNIT" USR1)"
 elif [ "$(capture "cd $REMOTE_PATH && grep -qs SIGUSR1 src/index.ts && echo yes || echo no")" != "yes" ]; then
   log "drain: running revision has no drain support - using the run-idle guard"
 else
   log "drain: SIGUSR1 -> $UNIT (waiting up to ${MAX_WAIT}s for idle=1)"
-  remote "$SYSCTL kill -s USR1 $UNIT"
+  # Fatal on failure: waiting for a drain that was never requested can only burn
+  # --max-wait and then report the bot as busy when it was never asked to stop.
+  remote "$(signal_snippet "$SYSTEMCTL_QUERY" "$UNIT" USR1)"
   DRAINED=1
   deadline=$(( $(date +%s) + MAX_WAIT ))
   while :; do
