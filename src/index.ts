@@ -128,6 +128,20 @@ const INTERNAL_DELIVERY_GATE_WAIT_MS = 5_000;
 const INTERNAL_DELIVERY_TIMEOUT_MS = 30_000;
 
 /**
+ * How long a user message may hold its channel's delivery slot.
+ *
+ * The slot is released only when the send settles, and `sendUserMessage()`
+ * settles after `agent_end`, which a detached subagent run can hold open for
+ * longer than a turn has any right to last. A wedged holder therefore used to
+ * pin the slot forever (every later prompt parked, every replay failed) until
+ * the process restarted. Generous on purpose: a real turn with tool calls and
+ * a subagent drain can legitimately take minutes, so this only has to be
+ * shorter than never.
+ */
+const userTurnDeliveryTimeoutMs =
+	Number(process.env.PI_DISCORD_USER_TURN_DELIVERY_TIMEOUT_MS) || 15 * 60_000;
+
+/**
  * Internal prompts (scheduled, /queue, orphan wake) must not hold a channel's
  * delivery slot forever. On timeout the underlying run is cancelled so it cannot
  * keep mutating the session tree after the slot is released.
@@ -460,7 +474,21 @@ function logOutstandingSubagentRuns(channelId: string): void {
 		if (runStoreUnavailableLogged) return;
 		runStoreUnavailableLogged = true;
 	}
-	console.warn(`[watchdog] ${channelId} ${snapshot}`);
+	// The delivery slot is the other half of the wedge: a run can be gone (nothing
+	// outstanding) while its abandoned holder still owns the channel's slot. Name
+	// the holder and its age here, so the next journal line distinguishes
+	// "drain still working" from "slot pinned by a session that no longer exists".
+	console.warn(`[watchdog] ${channelId} ${snapshot} ${describeDeliverySlot(channelId)}`);
+}
+
+/** Holder state of the channel's delivery slot, for the recovery snapshot. */
+function describeDeliverySlot(channelId: string): string {
+	try {
+		const { busy, heldForMs } = channelDeliveryGate.snapshot(channelId);
+		return busy ? `gate busy heldFor=${Math.round(heldForMs / 1000)}s` : "gate idle";
+	} catch (err) {
+		return `gate snapshot failed: ${String(err)}`;
+	}
 }
 
 /**
@@ -1549,11 +1577,17 @@ async function finishChannelTurn(
  * sendUserMessage() resolves only once the whole turn settles, and the turn a
  * replay exists for is the wedged one that never settles. Delivery is therefore
  * observed on the user `message_start` event instead.
+ *
+ * `onUserMessageDelivered` is the same observation one event later, carrying the
+ * pi entry id the user message was appended as: the message handler needs it to
+ * advance the branch tip for a turn that never reaches its settle path.
  */
 interface SessionSubscription {
 	setPendingDiscordMessageId: (id: string, isReply: boolean) => void;
 	/** Resolves true when that Discord message is appended as a user message. */
 	waitForUserMessageDelivered: (discordMessageId: string, timeoutMs: number) => Promise<boolean>;
+	/** Calls `observer` once with the pi entry id that Discord message was appended as. */
+	onUserMessageDelivered: (discordMessageId: string, observer: (userEntryId: string) => void) => void;
 }
 
 function subscribeToSession(
@@ -1581,6 +1615,22 @@ function subscribeToSession(
 		if (!waiters) return;
 		deliveryWaiters.delete(discordMessageId);
 		for (const finish of [...waiters]) finish(true);
+	}
+
+	/**
+	 * One-shot observers waiting for the pi entry id a Discord message lands as.
+	 *
+	 * Kept separate from `deliveryWaiters`: that map fires on `message_start`,
+	 * which is before the entry exists (`message_end` is where it is appended),
+	 * and its callers only need to know the text arrived.
+	 */
+	const deliveredEntryObservers = new Map<string, (userEntryId: string) => void>();
+
+	function notifyUserEntryRecorded(discordMessageId: string, userEntryId: string): void {
+		const observer = deliveredEntryObservers.get(discordMessageId);
+		if (!observer) return;
+		deliveredEntryObservers.delete(discordMessageId);
+		observer(userEntryId);
 	}
 	// Captured at agent_end (synchronous, all messages appended) for use in .then()
 	let capturedAssistantEntryId: string | null = null;
@@ -1678,6 +1728,9 @@ function subscribeToSession(
 								userEntryId,
 								advanceTip: false,
 							});
+							// No inferred entry ids downstream: this is the id the message was
+							// appended as, which a wedged turn never gets to report itself.
+							notifyUserEntryRecorded(lastDiscordMessageId, userEntryId);
 						}
 						log(`[${channelId}] Tracked user message ${lastDiscordMessageId} → Pi entry ${userEntryId}`);
 					}
@@ -1900,6 +1953,12 @@ function subscribeToSession(
 				timer.unref?.();
 				waiters.add(finish);
 			}),
+		onUserMessageDelivered: (discordMessageId: string, observer: (userEntryId: string) => void) => {
+			// One observer per Discord message id: the message handler is the only
+			// caller, and a second registration would mean two slots claiming the
+			// same message.
+			deliveredEntryObservers.set(discordMessageId, observer);
+		},
 	};
 }
 
@@ -3496,6 +3555,21 @@ async function main() {
 		await sendQueue.release(channelId, 10_000);
 		const disposedSession = discordSession.session;
 		sessionStore.dispose(channelId);
+		// The disposed session's send is still holding the delivery slot: its release
+		// lives in the gate's `finally`, which cannot run until the settle path it is
+		// waiting on returns, and that is the drain this recovery exists because of.
+		// Nobody else can release it either, so without this reset the channel stays
+		// dead after a successful recreate - every new prompt parks, every replay
+		// fails - until the process restarts.
+		//
+		// Safe to abandon that holder: `AgentSession.dispose()` aborts the run at the
+		// agent level (`agent.abort()`), so the turn cannot reach a prompt of its own
+		// again, and the gate's release is idempotent. The one write that can still
+		// land - branch metadata recorded by the abandoned turn - is guarded in
+		// deliver() by a live-session identity check.
+		const heldBeforeReset = describeDeliverySlot(channelId);
+		channelDeliveryGate.reset(channelId);
+		console.warn(`[watchdog] ${channelId} delivery slot reset after session dispose (was: ${heldBeforeReset})`);
 		// The wedged turn never reached its agent_end cleanup, so its typing
 		// indicator would otherwise keep pulsing until Discord's own timeout.
 		applyTypingEvent(channelId, { type: "turn_end" });
@@ -4758,22 +4832,50 @@ async function main() {
 
 			// Attribution is per Discord message id, set only for the message whose
 			// slot is active. Replay sets its own id before its send.
-			sessionSubscriptions.get(channelId)?.setPendingDiscordMessageId(message.id, !!message.reference);
+			const subscription = sessionSubscriptions.get(channelId);
+			subscription?.setPendingDiscordMessageId(message.id, !!message.reference);
 			applyTypingEvent(channelId, { type: "turn_start" });
 
+			// The session this turn belongs to. Recovery replaces it, and a turn that is
+			// still draining must then stop writing branch metadata: it would be writing
+			// about the disposed transcript, from a leaf id that no longer means anything.
+			const owningSession = session;
 			const leafBefore = session.sessionManager.getLeafId();
 			let delivered = false;
-			try {
-				await session.sendUserMessage(finalContent);
-				delivered = true;
+			let recorded = false;
+			// `userEntryId` is passed whenever it is known. Leaning on the inference below
+			// at delivery time would pick the user entry's *parent*: at `message_end` the
+			// user entry is still the leaf, so "the parent of the leaf" is the pre-turn tip.
+			const record = (userEntryId?: string): void => {
+				if (recorded) return;
+				if (sessionStore.get(channelId)?.session !== owningSession) {
+					log(`[${channelId}] Skipping branch metadata for ${message.id}: session was replaced`);
+					return;
+				}
+				recorded = true;
 				recordDeliveredMessage({
 					sessionDir,
 					channelId,
-					sessionManager: session.sessionManager,
+					sessionManager: owningSession.sessionManager,
 					leafBefore,
 					discordMessageId: message.id,
 					isReply: !!message.reference,
+					...(userEntryId ? { userEntryId } : {}),
 				});
+			};
+			// Delivery is observable long before the settle: `message_end` appends the
+			// user entry and the SDK's `sendUserMessage()` returns only after
+			// `agent_end`, which a detached subagent run can hold open indefinitely.
+			// Recording here keeps the turn attributable (and its tip advancing) even
+			// when the settle never comes.
+			subscription?.onUserMessageDelivered(message.id, (userEntryId) => {
+				delivered = true;
+				record(userEntryId);
+			});
+			try {
+				await session.sendUserMessage(finalContent);
+				delivered = true;
+				record();
 			} catch (error) {
 				console.error(`[${channelId}] Error sending message:`, error);
 				applyTypingEvent(channelId, { type: "turn_end" });
@@ -4805,7 +4907,25 @@ async function main() {
 
 		// Bound the wait: a wedged run must not block this prompt forever. When
 		// the slot cannot be acquired in time the durable store owns delivery.
-		const outcome = await channelDeliveryGate.tryRun(channelId, abortWaitTimeoutMs, deliver);
+		//
+		// The holder is bounded too, and for the same reason one layer down: the slot
+		// stays held until `deliver()` settles, and `deliver()` waits on a send that
+		// returns after `agent_end` - which a detached subagent run can hold open for
+		// longer than the turn deserves. Releasing the slot early is safe: a prompt
+		// arriving while that run is still active is parked by the admission check
+		// at the top of deliver(), not by the gate.
+		const outcome = await channelDeliveryGate.tryRun(channelId, abortWaitTimeoutMs, async () => {
+			try {
+				await withTimeout(deliver(), userTurnDeliveryTimeoutMs, `user message ${message.id}`);
+			} catch (error) {
+				// The run itself is left to the watchdog, which owns abort and recovery
+				// for a turn that will not settle. Park nothing here: the message may
+				// already have reached the session.
+				console.warn(
+					`[${channelId}] Delivery for message ${message.id} did not settle within ${userTurnDeliveryTimeoutMs}ms - releasing the delivery slot: ${String(error)}`
+				);
+			}
+		});
 		if (!outcome.acquired) {
 			const parked = parkForReplay("delivery-gate-busy");
 			log(`[${channelId}] Delivery slot busy; message ${message.id} ${parked ? "parked for replay" : "could not be parked"}`);
