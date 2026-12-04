@@ -49,7 +49,7 @@ import {
 import { isNonRetryableModelError, retryHintForModelError } from "./retry-policy.ts";
 import { splitMessagePreservingCodeBlocks, DISCORD_CHUNK_LIMIT } from "./message-chunker.ts";
 import { STALE_ASYNC_WORK_TIMEOUT_MS } from "./subagent-gate.ts";
-import { createPendingMessageStore, PENDING_MESSAGES_FILE } from "./pending-messages.ts";
+import { createPendingMessageStore, PENDING_MESSAGES_FILE, decideRecoveryReplay } from "./pending-messages.ts";
 import { createDrainController, DRAIN_MARKER_FILENAME, defaultStateDir } from "./drain.ts";
 import {
 	evaluateIdleQueueRecovery,
@@ -67,6 +67,11 @@ import {
 import { saveChannelThinkingMode, setThinkingModeEnabled, isThinkingModeEnabled, loadChannelThinkingMode, DEFAULT_THINKING_MODE } from "./thinking-mode.ts";
 import { TypingManager, type TypingChannel } from "./typing-manager.ts";
 import { ChannelSendQueue, withTimeout } from "./send-queue.ts";
+import { createSweepGuard } from "./sweep-guard.ts";
+import {
+	boundUserTurnDelivery,
+	resolveUserTurnDeliveryTimeoutMs,
+} from "./user-turn-delivery.ts";
 import { createTypingState, decideTyping, isDelegationTool, type TypingEvent, type TypingState } from "./typing-policy.ts";
 import { TurnEpochs } from "./turn-epoch.ts";
 import { InFlightTools } from "./in-flight-tools.ts";
@@ -136,16 +141,55 @@ const INTERNAL_DELIVERY_TIMEOUT_MS = 30_000;
 /**
  * How long a user message may hold its channel's delivery slot.
  *
- * The slot is released only when the send settles, and `sendUserMessage()`
- * settles after `agent_end`, which a detached subagent run can hold open for
- * longer than a turn has any right to last. A wedged holder therefore used to
- * pin the slot forever (every later prompt parked, every replay failed) until
- * the process restarted. Generous on purpose: a real turn with tool calls and
- * a subagent drain can legitimately take minutes, so this only has to be
- * shorter than never.
+ * A wedged holder used to pin the slot forever (every later prompt parked,
+ * every replay failed) until the process restarted, and the first fix - 15
+ * minutes - was still longer than a user waits before sending "status?". See
+ * src/user-turn-delivery.ts for why a few minutes is the compromise.
  */
-const userTurnDeliveryTimeoutMs =
-	Number(process.env.PI_DISCORD_USER_TURN_DELIVERY_TIMEOUT_MS) || 15 * 60_000;
+const userTurnDeliveryTimeoutMs = resolveUserTurnDeliveryTimeoutMs(
+	process.env.PI_DISCORD_USER_TURN_DELIVERY_TIMEOUT_MS
+);
+
+/**
+ * Hard ceiling for one self-heal sweep.
+ *
+ * Every await in the sweep used to be unbounded, and the whole sweep sits behind
+ * a single in-flight latch: one slow channel stopped the replay pass for the
+ * rest of the process lifetime. A sweep older than this is abandoned and a
+ * fresh one is allowed to start (see src/sweep-guard.ts).
+ */
+const SELF_HEAL_SWEEP_HARD_CEILING_MS =
+	Number(process.env.PI_DISCORD_SELF_HEAL_SWEEP_CEILING_MS) || 150_000;
+
+/**
+ * Budget for one channel's orphan-wake step inside a sweep.
+ *
+ * A wake that reached the session is deliberately awaited until its turn
+ * settles, because the delivery slot must not be handed back while the run is
+ * live - so this step can outlast the whole sweep ceiling on its own. Bounding
+ * it here keeps a single wake from starving the replay pass; the turn itself is
+ * left to the stall watchdog, which owns recovery for a run that will not
+ * settle.
+ */
+const SWEEP_WAKE_STEP_TIMEOUT_MS = Number(process.env.PI_DISCORD_SWEEP_WAKE_STEP_TIMEOUT_MS) || 20_000;
+
+/** Budget for the whole orphan-completion pass inside a sweep. */
+const SWEEP_ORPHAN_PASS_TIMEOUT_MS =
+	Number(process.env.PI_DISCORD_SWEEP_ORPHAN_PASS_TIMEOUT_MS) || 30_000;
+
+/** Budget for one channel's replay inside a sweep. */
+const SWEEP_REPLAY_STEP_TIMEOUT_MS =
+	Number(process.env.PI_DISCORD_SWEEP_REPLAY_STEP_TIMEOUT_MS) || 60_000;
+
+/**
+ * A sweep slower than this is logged with its duration and channel count.
+ *
+ * The sweep had no start/end logging at all, so a hung await was invisible in
+ * the journal: the only symptom was "still running from the previous tick",
+ * which named the latch but not the work. Below the threshold a sweep is normal
+ * housekeeping and must not add a line every minute.
+ */
+const SWEEP_SLOW_LOG_MS = 5_000;
 
 /**
  * How many times one orphan wake may fail before the watchdog abandons it.
@@ -1261,6 +1305,9 @@ function startSessionKeeper(deps: {
  */
 const cronChannelCache = new Map<string, DMChannel | TextChannel | NewsChannel>();
 
+/** Bound on one Discord channel fetch; see fetchChannelObject(). */
+const CHANNEL_FETCH_TIMEOUT_MS = Number(process.env.PI_DISCORD_CHANNEL_FETCH_TIMEOUT_MS) || 10_000;
+
 /**
  * channelId -> sessionId that the cron subscription is currently bound to.
  */
@@ -1268,13 +1315,23 @@ const cronSubscribedSessions = new Map<string, string>();
 
 /**
  * Fetch (and cache) the Discord channel object for a channel ID.
+ *
+ * Bounded: `channels.fetch()` has no timeout of its own, and this is called from
+ * the sweep's recovery, wake and replay paths. A fetch that never returned would
+ * therefore hang the very pass that exists to recover hung channels - so a
+ * timeout is reported as "channel unavailable" (the caller's existing answer for
+ * a fetch that failed) instead of being awaited forever.
  */
 async function fetchChannelObject(chId: string): Promise<DMChannel | TextChannel | NewsChannel | undefined> {
 	const cached = cronChannelCache.get(chId);
 	if (cached) return cached;
 	if (!discordClient) return undefined;
 	try {
-		const fetched = await discordClient.channels.fetch(chId);
+		const fetched = await withTimeout(
+			discordClient.channels.fetch(chId),
+			CHANNEL_FETCH_TIMEOUT_MS,
+			`channel fetch for ${chId}`
+		);
 		const channel = fetched as DMChannel | TextChannel | NewsChannel | null;
 		if (channel) cronChannelCache.set(chId, channel);
 		return channel ?? undefined;
@@ -3323,7 +3380,22 @@ async function main() {
 				});
 				if (!decision.orphan) continue;
 
-				await wakeOrphanedCompletion(channelId, decision);
+				// Bounded: a delivered wake is awaited until its turn settles, because the
+				// delivery slot must not be handed back while the run is live. That made one
+				// slow channel consume the whole sweep budget, so the step is bounded here
+				// and the turn is left to the stall watchdog.
+				try {
+					await withTimeout(
+						wakeOrphanedCompletion(channelId, decision),
+						SWEEP_WAKE_STEP_TIMEOUT_MS,
+						`orphan wake for ${channelId}`
+					);
+				} catch (err) {
+					console.warn(
+						`[watchdog] ${channelId} orphan wake step did not finish within ` +
+							`${SWEEP_WAKE_STEP_TIMEOUT_MS}ms - leaving it to the stall watchdog: ${String(err)}`
+					);
+				}
 			} catch (err) {
 				console.error(`[discord] Orphan completion check failed for ${channelId}:`, err);
 			}
@@ -4172,6 +4244,39 @@ async function main() {
 				// send path below parks the message if the session is still busy.
 				await abortModelActivitiesBounded(discordSession, channelId);
 				// dont hide typing manager, fall through to sending the interrupted message to the agent
+			} else {
+				// A recovery that forgets the parked messages answers the wrong question:
+				// this channel owes the user an answer to text it never delivered, and the
+				// agent cannot know that. Production 2026-12-04 00:12: the user's real
+				// question sat on disk while the recovered turn answered "status?" with
+				// "nothing was running from my side". Replay what is owed first; this
+				// prompt then follows (the send path parks it while the replayed turn
+				// runs, which is the honest order).
+				const replayDecision = decideRecoveryReplay({
+					healed,
+					parkedCount: pendingMessages.forChannel(channelId).length,
+					draining: drain.isDraining(),
+					replayInFlight: replaysInFlight.has(channelId),
+				});
+				if (replayDecision.replay) {
+					console.warn(
+						`[${channelId}] First-contact recovery: replaying parked message(s) before this prompt ` +
+							`so the agent answers what this channel still owes`
+					);
+					try {
+						// Bounded: the message that triggered the recovery must still get an
+						// answer even if the replay itself wedges.
+						await withTimeout(
+							replayPendingMessages(channelId),
+							SWEEP_REPLAY_STEP_TIMEOUT_MS,
+							`recovery replay for ${channelId}`
+						);
+					} catch (err) {
+						console.error(`[${channelId}] Recovery replay did not complete:`, err);
+					}
+				} else {
+					log(`[${channelId}] Recovery replay skipped (${replayDecision.refusal})`);
+				}
 			}
 		}
 
@@ -5217,16 +5322,15 @@ async function main() {
 		// arriving while that run is still active is parked by the admission check
 		// at the top of deliver(), not by the gate.
 		const outcome = await channelDeliveryGate.tryRun(channelId, abortWaitTimeoutMs, async () => {
-			try {
-				await withTimeout(deliver(), userTurnDeliveryTimeoutMs, `user message ${message.id}`);
-			} catch (error) {
-				// The run itself is left to the watchdog, which owns abort and recovery
-				// for a turn that will not settle. Park nothing here: the message may
-				// already have reached the session.
-				console.warn(
-					`[${channelId}] Delivery for message ${message.id} did not settle within ${userTurnDeliveryTimeoutMs}ms - releasing the delivery slot: ${String(error)}`
-				);
-			}
+			// Bounded hold: the run itself is left to the watchdog, which owns abort
+			// and recovery for a turn that will not settle. Parking nothing here is
+			// deliberate - the message may already have reached the session, and the
+			// released slot is what lets the replay sweep reach the *next* message.
+			await boundUserTurnDelivery(deliver, {
+				channelId,
+				messageId: message.id,
+				timeoutMs: userTurnDeliveryTimeoutMs,
+			});
 		});
 		if (!outcome.acquired) {
 			const parked = parkForReplay("delivery-gate-busy");
@@ -5332,8 +5436,15 @@ async function main() {
 	// One catch-up pass for background completions that were written to a transcript
 	// but never announced: a restart while a workflow was still running is how that
 	// happens, and without this the channel stays silent until a human prompts it.
+	//
+	// Bounded like the sweep's own pass: startup must reach the message loop even
+	// when a wake cannot settle.
 	try {
-		await runOrphanCompletionSweep();
+		await withTimeout(
+			runOrphanCompletionSweep(),
+			SWEEP_ORPHAN_PASS_TIMEOUT_MS,
+			"orphan completion sweep at startup"
+		);
 	} catch (err) {
 		console.error("[discord] Orphan completion sweep at startup failed:", err);
 	}
@@ -5351,6 +5462,7 @@ async function main() {
 			log("[drain] skipped self-heal sweep: draining for deploy");
 			return;
 		}
+		const sweepStartedAt = Date.now();
 		const releasedChannels = sweepStaleBackgroundWork();
 		const candidates = new Set([
 			...releasedChannels,
@@ -5484,7 +5596,24 @@ async function main() {
 		// Announce completions that were written to a transcript but never delivered.
 		// After the recovery pass (a rebuilt session is idle by then) and before the
 		// replay pass, which owns any channel that still has parked messages.
-		await runOrphanCompletionSweep();
+		//
+		// Bounded: a wake holds the delivery slot until its turn settles, so awaiting
+		// this pass unbounded starved the replay pass - and with it every parked
+		// message - for the whole wake budget (13 minutes in production on
+		// 2026-12-04). An overrunning pass is logged and left running; the sweep goes
+		// on to replay, which is the work the user can observe.
+		try {
+			await withTimeout(
+				runOrphanCompletionSweep(),
+				SWEEP_ORPHAN_PASS_TIMEOUT_MS,
+				"orphan completion sweep"
+			);
+		} catch (err) {
+			console.warn(
+				`[discord] orphan completion sweep did not finish within ${SWEEP_ORPHAN_PASS_TIMEOUT_MS}ms - ` +
+					`continuing to the replay pass: ${String(err)}`
+			);
+		}
 
 		for (const chId of candidates) {
 			if (sessionStore.get(chId)?.hasPendingBackgroundWork()) continue; // legitimately draining still			// A channel mid-rebuild is being handled by the recovery pass; replaying
@@ -5497,28 +5626,70 @@ async function main() {
 			// This pass is also where an idle session's stale queue is cleared: replay
 			// asks clearStaleIdleQueue() before its own queue guard, so the two cannot
 			// disagree about what is deliverable.
-			replayPendingMessages(chId).catch((err) => {
+			// Bounded: a replay that hangs must not keep this channel's replay latch
+			// set forever (replayPendingMessages clears it in its own finally, but the
+			// sweep still needs to reach the next tick).
+			withTimeout(
+				replayPendingMessages(chId),
+				SWEEP_REPLAY_STEP_TIMEOUT_MS,
+				`replay for ${chId}`
+			).catch((err) => {
 				console.error(`[discord] Replay sweep error for ${chId}:`, err);
 			});
+		}
+
+		// Duration + channel count only when the sweep was slow: a fast sweep is
+		// housekeeping, a slow one is the only evidence of which await is stuck.
+		const sweepElapsedMs = Date.now() - sweepStartedAt;
+		if (sweepElapsedMs > SWEEP_SLOW_LOG_MS) {
+			console.warn(
+				`[discord] Self-heal sweep took ${sweepElapsedMs}ms for ${candidates.size} channel(s)`
+			);
 		}
 	}
 
 	// A sweep can outlive its own 60s interval (recovery awaits a bounded abort per
 	// channel), and two overlapping sweeps would let one channel accrue both of its
 	// confirming ticks inside a single idle window.
-	let sweepInFlight = false;
+	//
+	// A single boolean was not enough: a sweep whose await never returns kept it
+	// set for the process lifetime, so every later tick was skipped and no channel
+	// could ever replay again. The guard abandons a sweep that overruns its ceiling
+	// and lets the next tick take over the latch; a generation number stops the
+	// abandoned sweep from clearing the latch that now belongs to its replacement.
+	const sweepGuard = createSweepGuard({ hardCeilingMs: SELF_HEAL_SWEEP_HARD_CEILING_MS });
 	setInterval(() => {
-		if (sweepInFlight) {
-			console.warn("[discord] Self-heal sweep still running from the previous tick - skipping this one");
+		const admission = sweepGuard.admit(Date.now());
+		if (admission.kind === "skipped") {
+			console.warn(
+				`[discord] Self-heal sweep still running from the previous tick - skipping this one ` +
+					`(in flight ${Math.round(admission.ageMs / 1000)}s, ceiling ${Math.round(
+						SELF_HEAL_SWEEP_HARD_CEILING_MS / 1000
+					)}s)`
+			);
 			return;
 		}
-		sweepInFlight = true;
+		if (admission.kind === "overran") {
+			console.warn(
+				`[discord] Self-heal sweep overran its ${SELF_HEAL_SWEEP_HARD_CEILING_MS}ms ceiling ` +
+					`(generation ${admission.abandonedGeneration} in flight ${Math.round(
+						admission.ageMs / 1000
+					)}s) - abandoning it and starting a fresh sweep; parked messages must not ` +
+					`wait for a dead sweep`
+			);
+		}
+		const generation = admission.generation;
 		runSelfHealSweep()
 			.catch((err) => {
 				console.error("[discord] Self-heal sweep error:", err);
 			})
 			.finally(() => {
-				sweepInFlight = false;
+				if (sweepGuard.finish(generation) === "stale") {
+					console.warn(
+						`[discord] Self-heal sweep generation ${generation} finished after being abandoned - ` +
+							`leaving the latch to the current sweep`
+					);
+				}
 			});
 	}, 60_000);
 

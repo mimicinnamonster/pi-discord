@@ -60,6 +60,12 @@ gotchas, and the update procedure.
   started a turn counts as delivered (the send settles at `agent_end`, so a
   settle timeout is not evidence of non-delivery), plus the bounded retry budget
   that stops a wake from being re-injected on every sweep
+- `src/sweep-guard.ts` - Latch and hard ceiling for the 60s self-heal sweep: a
+  sweep that overruns is abandoned so a fresh one can start, and a generation
+  number keeps the dead sweep from clearing the new one's latch (an unbounded
+  await in the sweep used to stop replay for every channel until restart)
+- `src/user-turn-delivery.ts` - Bound on how long one user message may hold its
+  channel's delivery slot, with a log line naming the released delivery
 - `src/branch-manager.ts` - Discord reply tree ↔ pi session tree mapping
 - `src/typing-manager.ts` - Typing indicator management
 - `src/token-stats.ts` - Token utilization statistics

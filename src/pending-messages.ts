@@ -49,6 +49,48 @@ export interface PendingMessageStore {
 	size(): number;
 }
 
+/**
+ * Whether a first-contact recovery should replay parked messages before it
+ * delivers the message that triggered the recovery.
+ *
+ * Why: on 2026-12-04 00:03 a user's question was parked behind a wedged run,
+ * the replay sweep was itself wedged, and the next message ("status?") then hit
+ * the first-contact recovery path. Recovery rebuilt the session and answered
+ * the literal "status?" - so the user was told "nothing was running" while
+ * their real question sat on disk unanswered. The parked messages are the only
+ * record that the channel owed the user an answer, so a recovery that forgets
+ * them produces a confidently wrong reply.
+ */
+export interface RecoveryReplayInput {
+	/** The first-contact recovery just rebuilt this channel's session. */
+	healed: boolean;
+	parkedCount: number;
+	/** A deploy is draining the bot; parked messages replay in the next process. */
+	draining: boolean;
+	/** A replay for this channel is already in flight. */
+	replayInFlight: boolean;
+}
+
+/** Why a recovery is not replaying parked messages. */
+export type RecoveryReplayRefusal =
+	/** The recovery gates refused: the message takes the interrupt path instead. */
+	| "not-recovered"
+	| "no-parked-messages"
+	| "draining"
+	| "replay-in-flight";
+
+export type RecoveryReplayDecision =
+	| { replay: true }
+	| { replay: false; refusal: RecoveryReplayRefusal };
+
+export function decideRecoveryReplay(input: RecoveryReplayInput): RecoveryReplayDecision {
+	if (!input.healed) return { replay: false, refusal: "not-recovered" };
+	if (input.parkedCount === 0) return { replay: false, refusal: "no-parked-messages" };
+	if (input.draining) return { replay: false, refusal: "draining" };
+	if (input.replayInFlight) return { replay: false, refusal: "replay-in-flight" };
+	return { replay: true };
+}
+
 export interface PendingMessageStoreOptions {
 	/** Injectable for tests. */
 	now?: () => number;

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
-import { createPendingMessageStore, type PendingMessage } from "../src/pending-messages.ts";
+import { createPendingMessageStore, decideRecoveryReplay, type PendingMessage } from "../src/pending-messages.ts";
 
 function tempStorePath(): string {
 	return join(mkdtempSync(join(tmpdir(), "pi-discord-pending-")), "pending-messages.json");
@@ -18,6 +18,39 @@ function message(overrides: Partial<PendingMessage> = {}): PendingMessage {
 		...overrides,
 	};
 }
+
+describe("recovery replay decision", () => {
+	it("replays what the channel owes before the message that triggered recovery", () => {
+		expect(
+			decideRecoveryReplay({ healed: true, parkedCount: 1, draining: false, replayInFlight: false })
+		).toEqual({ replay: true });
+	});
+
+	it("stays out of the way when the recovery gates refused", () => {
+		// The message then takes the interrupt path; replaying would deliver it twice.
+		expect(
+			decideRecoveryReplay({ healed: false, parkedCount: 3, draining: false, replayInFlight: false })
+		).toEqual({ replay: false, refusal: "not-recovered" });
+	});
+
+	it("does nothing when the channel owes nothing", () => {
+		expect(
+			decideRecoveryReplay({ healed: true, parkedCount: 0, draining: false, replayInFlight: false })
+		).toEqual({ replay: false, refusal: "no-parked-messages" });
+	});
+
+	it("leaves parked messages to the next process while draining", () => {
+		expect(
+			decideRecoveryReplay({ healed: true, parkedCount: 2, draining: true, replayInFlight: false })
+		).toEqual({ replay: false, refusal: "draining" });
+	});
+
+	it("does not start a second replay for the same channel", () => {
+		expect(
+			decideRecoveryReplay({ healed: true, parkedCount: 2, draining: false, replayInFlight: true })
+		).toEqual({ replay: false, refusal: "replay-in-flight" });
+	});
+});
 
 describe("pending message store", () => {
 	it("persists a parked message before it is handed to the SDK", () => {
